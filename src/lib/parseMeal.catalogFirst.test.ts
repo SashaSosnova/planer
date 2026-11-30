@@ -247,13 +247,13 @@ describe('catalog-first prompts', () => {
   })
 
   it('enrichSplitPiecesFromText recovers pieces the model dropped', () => {
-    const lines = [
-      { name: 'яйцо', grams: null as number | null },
-      { name: 'хлеб', grams: 30 as number | null },
+    const lines: MealSplitLine[] = [
+      { name: 'яйцо', grams: null, pieces: null },
+      { name: 'хлеб', grams: 30, pieces: null },
     ]
     enrichSplitPiecesFromText('яйца 2 шт, хлеб 30 г', lines)
     expect(lines[0]!.pieces).toBe(2)
-    expect(lines[1]!.pieces == null || lines[1]!.pieces === 0).toBe(true)
+    expect(lines[1]!.pieces).toBeNull()
   })
 
   it('split prompt mentions coffee-with-milk split rule', () => {

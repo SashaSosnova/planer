@@ -168,7 +168,7 @@ export function extractMealGrams(part: string): MealQuantity {
   return { name: text, grams: null, pieces: null }
 }
 
-function extractGrams(part: string): { name: string; grams: number | null } {
+function extractGrams(part: string): MealQuantity {
   return extractMealGrams(part)
 }
 

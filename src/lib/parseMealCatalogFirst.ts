@@ -137,17 +137,16 @@ export async function splitMealTextWithLlm(
   const parsed = await deepseekJson<MealSplitResult>(
     buildMealSplitPrompt({ text, mealType, eatingOut }),
   )
-  const items = (parsed.items ?? [])
-    .map((raw) => {
-      const name = String(raw?.name ?? '').trim()
-      if (!name) return null
-      const g = Number(raw?.grams)
-      const grams = Number.isFinite(g) && g > 0 ? g : null
-      const p = Number(raw?.pieces)
-      const pieces = Number.isFinite(p) && p > 0 ? p : null
-      return { name, grams, pieces } satisfies MealSplitLine
-    })
-    .filter((x): x is MealSplitLine => x != null)
+  const items: MealSplitLine[] = []
+  for (const raw of parsed.items ?? []) {
+    const name = String(raw?.name ?? '').trim()
+    if (!name) continue
+    const g = Number(raw?.grams)
+    const grams = Number.isFinite(g) && g > 0 ? g : null
+    const p = Number(raw?.pieces)
+    const pieces = Number.isFinite(p) && p > 0 ? p : null
+    items.push({ name, grams, pieces })
+  }
 
   if (items.length === 0) {
     throw new Error('DeepSeek не вернул позиции')

@@ -268,9 +268,9 @@ export function catalogPickGroups(name: string, foods: FoodItem[]): CatalogPickG
     primary = resolved.candidates.map((c) => c.food as FoodItem)
     excludeIds = primary.map((f) => f.id)
   } else {
-    // Unmatched: still surface near head-stem pairs as primary if several.
+    // Unmatched: still surface near head-stem hits as primary.
     const near = findFoodCandidates(label, foods, 55, 6)
-    if (near.length >= 2) {
+    if (near.length >= 1) {
       primary = near.map((c) => c.food as FoodItem)
       excludeIds = primary.map((f) => f.id)
     }
@@ -372,7 +372,7 @@ export function patchDraft(
   const stillNeedsClarify = items.some((i) => {
     if (!i.name.trim() || i.source !== 'unknown') return false
     if (i.foodId && foods.some((f) => f.id === i.foodId)) return false
-    return catalogPickGroups(i.name, foods).primary.length >= 2
+    return catalogPickGroups(i.name, foods).primary.length >= 1
   })
   return applyDraftResolutionMeta(
     {
@@ -395,7 +395,7 @@ export function removeDraftItem(
   const stillNeedsClarify = items.some((i) => {
     if (!i.name.trim() || i.source !== 'unknown') return false
     if (i.foodId && foods.some((f) => f.id === i.foodId)) return false
-    return catalogPickGroups(i.name, foods).primary.length >= 2
+    return catalogPickGroups(i.name, foods).primary.length >= 1
   })
   return applyDraftResolutionMeta(
     {
@@ -493,7 +493,7 @@ export function MealDraftEditor({
     const idx = items.findIndex((i) => {
       if (i.source !== 'unknown' || !i.name.trim()) return false
       if (i.foodId && data.foods.some((f) => f.id === i.foodId)) return false
-      return catalogPickGroups(i.name, data.foods).primary.length >= 2
+      return catalogPickGroups(i.name, data.foods).primary.length >= 1
     })
     if (idx >= 0) setEditingIndex(idx)
   }, [itemsPickKey, collapsible, data.foods, items])
@@ -643,12 +643,12 @@ export function MealDraftEditor({
           ? { primary: [] as FoodItem[], related: [] as FoodItem[] }
           : catalogPickGroups(item.name, data.foods)
         const needsPick =
-          unmatched && !fromLibrary && pickGroups.primary.length >= 2
+          unmatched && !fromLibrary && pickGroups.primary.length >= 1
         const hasRelated = !fromLibrary && pickGroups.related.length > 0
         const replacing = replacingIndex === index
         const showPickPanel =
           !replacing &&
-          ((!fromLibrary && pickGroups.primary.length >= 2) || hasRelated)
+          ((!fromLibrary && pickGroups.primary.length >= 1) || hasRelated)
         /** Soft related / estimated rows are optional — only unknown+collision. */
         const askClarify = needsPick
         const per100 = linked ? linked.per100g : per100FromPortion(item)
@@ -778,7 +778,11 @@ export function MealDraftEditor({
               <div className="draft-pick-panel">
                 {needsPick && (
                   <>
-                    <p className="draft-pick-title">В каталоге несколько вариантов</p>
+                    <p className="draft-pick-title">
+                      {pickGroups.primary.length > 1
+                        ? 'В каталоге несколько вариантов'
+                        : 'Похожий продукт в каталоге'}
+                    </p>
                     <ul className="draft-food-list">
                       {pickGroups.primary.map((food) => (
                         <li key={food.id}>

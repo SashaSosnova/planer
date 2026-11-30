@@ -37,15 +37,20 @@ const tvorozhnySyr: FoodRef = {
 
 describe('extractMealGrams', () => {
   it.each([
-    ['творог 200 г', 'творог', 200],
-    ['творога 200 гр', 'творога', 200],
-    ['творог 200гр', 'творог', 200],
-    ['200 г творога', 'творога', 200],
-    ['200 гр творога', 'творога', 200],
-    ['200гр творога', 'творога', 200],
-    ['гречка', 'гречка', null],
-  ] as const)('%s → name=%s grams=%s', (input, name, grams) => {
-    expect(extractMealGrams(input)).toEqual({ name, grams })
+    ['творог 200 г', 'творог', 200, null],
+    ['творога 200 гр', 'творога', 200, null],
+    ['творог 200гр', 'творог', 200, null],
+    ['200 г творога', 'творога', 200, null],
+    ['200 гр творога', 'творога', 200, null],
+    ['200гр творога', 'творога', 200, null],
+    ['гречка', 'гречка', null, null],
+    ['яйца 2 шт', 'яйца', null, 2],
+    ['яйца 2 шт.', 'яйца', null, 2],
+    ['2 шт яйца', 'яйца', null, 2],
+    ['2 штуки яиц', 'яиц', null, 2],
+    ['2 яйца', 'яйца', null, 2],
+  ] as const)('%s → name=%s grams=%s pieces=%s', (input, name, grams, pieces) => {
+    expect(extractMealGrams(input)).toEqual({ name, grams, pieces })
   })
 })
 
@@ -151,4 +156,23 @@ describe('parseMealLocal', () => {
     expect(draft.items[0]!.kcal).toBe(0)
     expect(draft.items[0]!.name).toMatch(/хумус/i)
   })
+
+  it.each(['яйца 2 шт', '2 шт яйца', '2 яйца'])(
+    'multiplies egg pieces for %s',
+    (input) => {
+      const egg: FoodRef = {
+        id: 'e1',
+        name: 'Яйцо',
+        aliases: generateAliases('Яйцо').concat(['яйца', 'яиц']),
+        per100g: { kcal: 157, protein: 13, fat: 11, carbs: 0.7 },
+        kind: 'ingredient',
+        portionGrams: 55,
+      }
+      const draft = parseMealLocal(input, [egg])
+      expect(draft.items).toHaveLength(1)
+      expect(draft.items[0]!.name).toBe('Яйцо')
+      expect(draft.items[0]!.grams).toBe(110)
+      expect(draft.items[0]!.source).toBe('library')
+    },
+  )
 })

@@ -166,6 +166,8 @@ const CASES: Array<{ input: string; exp: Expectation; cat: string }> = [
   { cat: 'decl', input: '200 г курицы', exp: { firstName: 'Курица', firstGrams: 200, source: 'library' } },
   { cat: 'decl', input: 'куриная грудка 150 г', exp: { firstName: 'Курица', firstGrams: 150, source: 'library' } },
   { cat: 'decl', input: 'яйца 100 г', exp: { firstName: 'Яйцо', firstGrams: 100, source: 'library' } },
+  { cat: 'decl', input: 'яйца 2 шт', exp: { firstName: 'Яйцо', firstGrams: 110, source: 'library' } },
+  { cat: 'decl', input: '2 яйца', exp: { firstName: 'Яйцо', firstGrams: 110, source: 'library' } },
   { cat: 'decl', input: 'овсянки 40 г', exp: { firstName: 'Овсянка', firstGrams: 40, source: 'library' } },
   { cat: 'decl', input: 'гречки 100г', exp: { firstName: 'Гречка', firstGrams: 100, source: 'library' } },
   { cat: 'decl', input: 'хлеба 20 г', exp: { firstName: 'Хлеб', firstGrams: 20, source: 'library' } },
@@ -363,15 +365,6 @@ const CASES: Array<{ input: string; exp: Expectation; cat: string }> = [
 /** Documented limitations — asserted softly (must not crash; ideal behavior noted). */
 const KNOWN_ISSUES: Array<{ input: string; note: string; check: (d: ParsedMealDraft) => void }> = [
   {
-    input: '2 яйца',
-    note: 'Число штук без единиц не переводится в граммы (остаётся default 100 г на фразу)',
-    check: (d) => {
-      expect(d.items.length).toBe(1)
-      // Not 2×55g eggs — local parser has no piece→grams rules
-      expect(d.items[0]!.grams).not.toBe(110)
-    },
-  },
-  {
     input: 'гречка и курица',
     note: 'Простой список через «и» (2–6 коротких частей) — отдельные позиции',
     check: (d) => {
@@ -420,14 +413,16 @@ describe('human add-meal matrix', () => {
 
 describe('extractMealGrams human formats', () => {
   it.each([
-    ['200грамм творога', 'творога', 200],
-    ['творог 200грамм', 'творог', 200],
-    ['0.2 кг творога', 'творога', 200],
-    ['творог 0.2 кг', 'творог', 200],
-    ['творог 0,2 кг', 'творог', 200],
-    ['200 ml молока', 'молока', 200],
-  ] as const)('%s', (input, name, grams) => {
-    expect(extractMealGrams(input)).toEqual({ name, grams })
+    ['200грамм творога', 'творога', 200, null],
+    ['творог 200грамм', 'творог', 200, null],
+    ['0.2 кг творога', 'творога', 200, null],
+    ['творог 0.2 кг', 'творог', 200, null],
+    ['творог 0,2 кг', 'творог', 200, null],
+    ['200 ml молока', 'молока', 200, null],
+    ['яйца 2 шт', 'яйца', null, 2],
+    ['2 шт. яйца', 'яйца', null, 2],
+  ] as const)('%s', (input, name, grams, pieces) => {
+    expect(extractMealGrams(input)).toEqual({ name, grams, pieces })
   })
 })
 

@@ -2,7 +2,8 @@ import type { FoodRef, MealItem, MealType, ParsedMealDraft } from '../types'
 import { deepseekJson } from './deepseek'
 import { resolveCatalogMatch } from './foodMatch'
 import { coerceMealType, defaultMealTypeForNow } from './labels'
-import { defaultFoodGrams, defaultGramsForFoodName } from './foodPortion'
+import { defaultFoodGrams, defaultGramsForFoodName, resolveParsedGrams } from './foodPortion'
+import { extractMealGrams } from './parseMealLocal'
 import { capitalizeFoodName } from './foodName'
 import { unmatchedMealItem } from './mealUnknown'
 import { guessFallbackCategory, scalePer100g, sumMacros } from './nutrition'
@@ -44,9 +45,47 @@ function toEstimateItem(
 }
 
 function resolveGrams(line: MealSplitLine, food: FoodRef | null, eatingOut: boolean): number {
-  if (line.grams != null && line.grams > 0) return line.grams
+  const pieces = line.pieces != null && line.pieces > 0 ? line.pieces : null
+  if (pieces != null || (line.grams != null && line.grams > 0)) {
+    return resolveParsedGrams(
+      line.grams,
+      food,
+      line.grams != null && line.grams > 0,
+      line.name,
+      pieces,
+    )
+  }
   if (food) return defaultFoodGrams(food)
   return defaultGramsForFoodName(line.name) ?? (eatingOut ? 300 : 100)
+}
+
+/** Fill missing `pieces` from the original text when the model drops «2 шт». */
+export function enrichSplitPiecesFromText(text: string, lines: MealSplitLine[]): void {
+  const chunks = text
+    .split(/[,;\n]+/)
+    .map((c) => c.trim())
+    .filter(Boolean)
+  if (chunks.length === 0) return
+
+  if (lines.length === 1) {
+    const qty = extractMealGrams(text.replace(/\s+/g, ' ').trim())
+    if (qty.pieces != null && qty.pieces > 0 && !(lines[0]!.pieces != null && lines[0]!.pieces > 0)) {
+      lines[0]!.pieces = qty.pieces
+    }
+    return
+  }
+
+  for (const chunk of chunks) {
+    const qty = extractMealGrams(chunk)
+    if (!(qty.pieces != null && qty.pieces > 0) || !qty.name) continue
+    const needle = qty.name.toLowerCase().replace(/ё/g, 'е')
+    const line = lines.find((l) => {
+      if (l.pieces != null && l.pieces > 0) return false
+      const n = l.name.toLowerCase().replace(/ё/g, 'е')
+      return n.includes(needle) || needle.includes(n) || n.startsWith(needle.slice(0, 4))
+    })
+    if (line) line.pieces = qty.pieces
+  }
 }
 
 /**
@@ -104,7 +143,9 @@ export async function splitMealTextWithLlm(
       if (!name) return null
       const g = Number(raw?.grams)
       const grams = Number.isFinite(g) && g > 0 ? g : null
-      return { name, grams } satisfies MealSplitLine
+      const p = Number(raw?.pieces)
+      const pieces = Number.isFinite(p) && p > 0 ? p : null
+      return { name, grams, pieces } satisfies MealSplitLine
     })
     .filter((x): x is MealSplitLine => x != null)
 
@@ -185,6 +226,7 @@ export async function parseMealCatalogFirst(
   eatingOut: boolean,
 ): Promise<ParsedMealDraft> {
   const split = await splitMealTextWithLlm(text, mealType, eatingOut)
+  enrichSplitPiecesFromText(text, split.items)
   const out = Boolean(split.eatingOut ?? eatingOut)
   const { items: slots, unknown, needsPick } = applyCatalogToSplit(split.items, foods, out)
 

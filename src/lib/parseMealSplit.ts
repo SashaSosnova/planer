@@ -5,6 +5,8 @@ export type MealSplitLine = {
   name: string
   /** null when the user did not write a weight → use catalog portion. */
   grams: number | null
+  /** «2 шт» / «2 яйца» — multiply by catalog portionGrams. */
+  pieces?: number | null
 }
 
 export type MealSplitResult = {
@@ -37,17 +39,19 @@ export function buildMealSplitPrompt(input: {
   "mealType": "breakfast"|"lunch"|"dinner"|"snack",
   "eatingOut": ${eatingOut},
   "items": [
-    { "name": "строка", "grams": число_или_null }
+    { "name": "строка", "grams": число_или_null, "pieces": число_или_null }
   ],
   "notes": ""
 }
 
 Правила:
 - Каждая строка / позиция через запятую / «и» между короткими названиями — отдельный item.
-- name — продукт без веса (например «яйцо куриное», «сыр пармезан»).
+- name — продукт без веса и без числа штук (например «яйцо», «сыр пармезан»).
 - grams: ЧИСЛО только если вес ЯВНО написан (г, гр, мл, кг). Иначе grams = null.
-- ЗАПРЕЩЕНО: штуки как граммы («яйцо» → null, не 1 и не 2).
-- «2 яйца» без веса в граммах → одна позиция name «яйцо», grams null (приложение подставит порцию из справочника; лучше указать «2 яйца 110 г» если нужно).
+- pieces: число штук, если указано («2 шт», «яйца 2 шт», «2 яйца»). Иначе pieces = null.
+- ЗАПРЕЩЕНО: штуки как граммы («2 яйца» → grams null, pieces 2 — не grams: 2).
+- «яйца 2 шт» / «2 яйца» → одна позиция name «яйцо», grams null, pieces 2 (приложение умножит на порцию из справочника).
+- «яйцо» без числа → pieces null (приложение подставит 1 порцию).
 - «кофе с молоком» → две позиции: кофе + молоко (grams null) ИЛИ одна «кофе с молоком» с grams null.
 - НЕ считай КБЖУ. НЕ подставляй foodId.
 - eatingOut=${eatingOut}: если true и это одно сложное блюдо кафе — одна позиция, короткое name.

@@ -22,6 +22,7 @@ import { deepseekJson } from './deepseek'
 import { isLlmConfigured } from './parseMealLlm'
 import {
   applyCatalogToSplit,
+  enrichSplitPiecesFromText,
   estimateMealItemMacros,
   estimateUnknownMacrosWithLlm,
   parseMealCatalogFirst,
@@ -231,7 +232,28 @@ describe('catalog-first prompts', () => {
     expect(p).toMatch(/grams = null/i)
     expect(p).toMatch(/НЕ считай КБЖУ/i)
     expect(p).toMatch(/ЗАПРЕЩЕНО: штуки как граммы/i)
+    expect(p).toMatch(/pieces 2/i)
     expect(p).toContain('яйцо')
+  })
+
+  it('applies pieces × portionGrams for eggs', () => {
+    const { items, unknown } = applyCatalogToSplit(
+      [{ name: 'яйцо куриное', grams: null, pieces: 2 }],
+      CATALOG,
+      false,
+    )
+    expect(unknown).toEqual([])
+    expect(items[0]).toMatchObject({ name: 'Яйцо куриное', grams: 110, source: 'library' })
+  })
+
+  it('enrichSplitPiecesFromText recovers pieces the model dropped', () => {
+    const lines = [
+      { name: 'яйцо', grams: null as number | null },
+      { name: 'хлеб', grams: 30 as number | null },
+    ]
+    enrichSplitPiecesFromText('яйца 2 шт, хлеб 30 г', lines)
+    expect(lines[0]!.pieces).toBe(2)
+    expect(lines[1]!.pieces == null || lines[1]!.pieces === 0).toBe(true)
   })
 
   it('split prompt mentions coffee-with-milk split rule', () => {

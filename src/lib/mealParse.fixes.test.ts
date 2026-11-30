@@ -126,4 +126,25 @@ describe('coffee with milk / egg portions', () => {
     )
     expect(draft.items[0]!.grams).toBe(55)
   })
+
+  it('finalizeDraft multiplies pieces from user text «яйца 2 шт»', () => {
+    const egg: FoodRef = {
+      id: 'e1',
+      name: 'Яйцо куриное',
+      aliases: ['яйцо', 'яйца'],
+      per100g: { kcal: 157, protein: 13, fat: 11, carbs: 0.7 },
+      kind: 'ingredient',
+      portionGrams: 55,
+    }
+    const draft = finalizeDraft(
+      'breakfast',
+      [{ name: 'Яйцо куриное', grams: 55, foodId: 'e1', source: 'library' }],
+      [egg],
+      false,
+      undefined,
+      'deepseek',
+      'яйца 2 шт',
+    )
+    expect(draft.items[0]!.grams).toBe(110)
+  })
 })

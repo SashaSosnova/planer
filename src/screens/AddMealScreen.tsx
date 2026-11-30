@@ -380,7 +380,7 @@ export function AddMealScreen({
         const stillNeedsClarify = items.some((i) => {
           if (!i.name.trim() || i.source !== 'unknown') return false
           if (i.foodId && data.foods.some((f) => f.id === i.foodId)) return false
-          return catalogPickGroups(i.name, data.foods).primary.length >= 2
+          return catalogPickGroups(i.name, data.foods).primary.length >= 1
         })
         return applyDraftResolutionMeta(
           {

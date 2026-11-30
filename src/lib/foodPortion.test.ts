@@ -21,10 +21,16 @@ describe('foodPortion', () => {
     expect(resolveParsedGrams(100, { portionGrams: 180 }, true)).toBe(100)
   })
 
-  it('replaces piece-count grams with typical portion', () => {
+  it('replaces piece-count grams with typical portion when pieces not passed', () => {
     expect(resolveParsedGrams(2, { portionGrams: 55 }, false, 'яйцо')).toBe(55)
     expect(resolveParsedGrams(1, null, false, 'яйцо куриное')).toBe(55)
     expect(resolveParsedGrams(2, null, true, 'яйцо')).toBe(2)
+  })
+
+  it('multiplies explicit pieces by portion size', () => {
+    expect(resolveParsedGrams(null, { portionGrams: 55 }, false, 'яйцо', 2)).toBe(110)
+    expect(resolveParsedGrams(2, { portionGrams: 55 }, false, 'яйцо', 2)).toBe(110)
+    expect(resolveParsedGrams(110, { portionGrams: 55 }, true, 'яйцо', 2)).toBe(110)
   })
 
   it('detects explicit grams in meal text', () => {

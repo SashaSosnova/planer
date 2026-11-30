@@ -1,6 +1,6 @@
 /**
  * Ambiguous catalog matches: short query hits several head-stem variants
- * («творог» → мягкий 0,1% / 5%) — do not auto-pick or invent КБЖУ.
+ * («творог» → обычный / мягкий 0,1% / 5%) — do not silent-bind; show pick UI.
  */
 import { describe, expect, it } from 'vitest'
 import type { FoodRef } from '../types'
@@ -82,8 +82,22 @@ describe('resolveCatalogMatch ambiguous soft cottage', () => {
     expect(r.candidates.map((c) => c.food.id).sort()).toEqual(['s01', 's5'])
   })
 
-  it('auto-picks plain «Творог» when present', () => {
+  it('asks to pick among plain and soft variants — no silent auto-bind', () => {
     const r = resolveCatalogMatch('творог', [soft01, soft5, plain], { minScore: 70 })
+    expect(r.kind).toBe('ambiguous')
+    if (r.kind !== 'ambiguous') return
+    expect(r.candidates.map((c) => c.food.id).sort()).toEqual(['plain', 's01', 's5'])
+  })
+
+  it('asks to confirm a single soft variant instead of silent bind', () => {
+    const r = resolveCatalogMatch('творог', [soft01, cream], { minScore: 70 })
+    expect(r.kind).toBe('ambiguous')
+    if (r.kind !== 'ambiguous') return
+    expect(r.candidates.map((c) => c.food.id)).toEqual(['s01'])
+  })
+
+  it('auto-picks unique plain «Творог» when no soft variants', () => {
+    const r = resolveCatalogMatch('творог', [plain, cream], { minScore: 70 })
     expect(r.kind).toBe('match')
     if (r.kind !== 'match') return
     expect(r.food.id).toBe('plain')
@@ -91,6 +105,7 @@ describe('resolveCatalogMatch ambiguous soft cottage', () => {
 
   it('findBestFood returns null when ambiguous', () => {
     expect(findBestFood('творог', [soft01, soft5], 70)).toBeNull()
+    expect(findBestFood('творог', [soft01, soft5, plain], 70)).toBeNull()
   })
 
   it('exact longer query still matches one soft variant', () => {
@@ -137,6 +152,18 @@ describe('applyCatalogToSplit leaves ambiguous as unknown (no LLM slot)', () => 
     expect(items[1]?.source).toBe('library')
     expect(items[1]?.foodId).toBe('apple')
   })
+
+  it('plain + soft cottage all offered — none auto-bound', () => {
+    const { items, unknown, needsPick } = applyCatalogToSplit(
+      [{ name: 'творог', grams: 200 }],
+      [plain, soft01, soft5],
+      false,
+    )
+    expect(needsPick).toBe(1)
+    expect(unknown).toHaveLength(0)
+    expect(items[0]?.source).toBe('unknown')
+    expect(items[0]?.foodId).toBeUndefined()
+  })
 })
 
 describe('catalogPickOptions / rematch', () => {
@@ -145,6 +172,11 @@ describe('catalogPickOptions / rematch', () => {
   it('exposes both soft variants for «Творог»', () => {
     const opts = catalogPickOptions('Творог', foods)
     expect(opts.map((f) => f.id).sort()).toEqual(['s01', 's5'])
+  })
+
+  it('exposes plain + soft when all exist', () => {
+    const opts = catalogPickOptions('Творог', [...foods, asFoodItem(plain)])
+    expect(opts.map((f) => f.id).sort()).toEqual(['plain', 's01', 's5'])
   })
 
   it('rematch stays unmatched when ambiguous', () => {
@@ -191,13 +223,13 @@ describe('catalogPickGroups related', () => {
     expect(onlyCream.related.map((f) => f.id)).toEqual(['cream'])
   })
 
-  it('«сыр» auto-match keeps творожный сыр in related', () => {
+  it('«сыр» fuzzy hard-cheese hit asks to confirm; cream stays related', () => {
     const onlyHard = catalogPickGroups('Сыр', [hard])
-    expect(onlyHard.primary).toHaveLength(0)
+    expect(onlyHard.primary.map((f) => f.id)).toEqual(['hard'])
     expect(onlyHard.related).toHaveLength(0)
 
     const both = catalogPickGroups('Сыр', [hard, creamItem])
-    expect(both.primary).toHaveLength(0)
+    expect(both.primary.map((f) => f.id)).toEqual(['hard'])
     expect(both.related.map((f) => f.id)).toEqual(['cream'])
   })
 

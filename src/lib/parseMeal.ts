@@ -6,11 +6,7 @@ import { isLlmConfigured } from './parseMealLlm'
 import { parseMealCatalogFirst } from './parseMealCatalogFirst'
 import { extractMealGrams, parseMealLocal } from './parseMealLocal'
 import { coerceMealType, defaultMealTypeForNow, extractMealTypeFromText } from './labels'
-import {
-  defaultFoodGrams,
-  mealTextHasExplicitGrams,
-  resolveParsedGrams,
-} from './foodPortion'
+import { mealTextHasExplicitGrams, resolveParsedGrams } from './foodPortion'
 import { guessFallbackCategory, scalePer100g, sumMacros } from './nutrition'
 import { unmatchedMealItem } from './mealUnknown'
 import { sanitizeMealItems } from './sanitize'
@@ -28,14 +24,20 @@ function tryWholeLibraryMatch(
   if (looksLikeMealList(text)) return null
 
   const collapsed = text.replace(/\s+/g, ' ').trim()
-  const { name, grams: parsedGrams } = extractMealGrams(collapsed)
-  if (!name) return null
+  const qty = extractMealGrams(collapsed)
+  if (!qty.name) return null
 
-  const resolved = resolveCatalogMatch(name, foods, { minScore: 70 })
+  const resolved = resolveCatalogMatch(qty.name, foods, { minScore: 70 })
   if (resolved.kind !== 'match') return null
   const food = resolved.food
 
-  const grams = parsedGrams ?? defaultFoodGrams(food)
+  const grams = resolveParsedGrams(
+    qty.grams,
+    food,
+    qty.grams != null && qty.grams > 0,
+    food.name,
+    qty.pieces,
+  )
   if (!Number.isFinite(grams) || grams <= 0) return null
 
   const macros = scalePer100g(food.per100g, grams)
@@ -111,9 +113,13 @@ export function finalizeDraft(
   parseSource: ParsedMealDraft['parseSource'] = 'deepseek',
   userText?: string,
 ): ParsedMealDraft {
-  const queryName = userText ? extractMealGrams(userText.replace(/\s+/g, ' ').trim()).name : ''
+  const userQty = userText
+    ? extractMealGrams(userText.replace(/\s+/g, ' ').trim())
+    : null
+  const queryName = userQty?.name ?? ''
   const singleItem = items.length === 1
   const textHasWeights = userText ? mealTextHasExplicitGrams(userText) : true
+  const userPieces = singleItem ? (userQty?.pieces ?? null) : null
 
   const resolved = items.map((item) => {
     const query = singleItem && queryName ? queryName : item.name
@@ -130,7 +136,7 @@ export function finalizeDraft(
         if (viaId) {
           return toLibraryItem(
             viaId,
-            resolveParsedGrams(item.grams, viaId, textHasWeights, viaId.name),
+            resolveParsedGrams(item.grams, viaId, textHasWeights, viaId.name, userPieces),
           )
         }
       }
@@ -139,12 +145,12 @@ export function finalizeDraft(
       if (viaName) {
         return toLibraryItem(
           viaName,
-          resolveParsedGrams(item.grams, viaName, textHasWeights, viaName.name),
+          resolveParsedGrams(item.grams, viaName, textHasWeights, viaName.name, userPieces),
         )
       }
 
       if (item.foodId || (singleItem && queryName)) {
-        const grams = resolveParsedGrams(item.grams, null, textHasWeights, userLabel)
+        const grams = resolveParsedGrams(item.grams, null, textHasWeights, userLabel, userPieces)
         const lookCoffeeMilk = /кофе.*молок|молок.*кофе|латте|капучино/i.test(userLabel)
         const modelKcal = item.kcal ?? 0
         const keepModelMacros =
@@ -174,7 +180,7 @@ export function finalizeDraft(
       }
     }
 
-    const grams = resolveParsedGrams(item.grams, null, textHasWeights, item.name)
+    const grams = resolveParsedGrams(item.grams, null, textHasWeights, item.name, userPieces)
     const lookCoffeeMilk = /кофе.*молок|молок.*кофе|латте|капучино/i.test(item.name)
     const kcal = item.kcal ?? 0
     if (lookCoffeeMilk && !textHasWeights && kcal > 0 && kcal < 15 && grams >= 100) {

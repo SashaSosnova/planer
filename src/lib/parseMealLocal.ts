@@ -1,6 +1,6 @@
 import type { FoodRef, MealItem, MealType, ParsedMealDraft } from '../types'
 import { stripEatingOutMarkers, textSuggestsEatingOut } from './eatingOut'
-import { defaultFoodGrams, defaultGramsForFoodName } from './foodPortion'
+import { defaultGramsForFoodName, portionSizeGrams } from './foodPortion'
 import { findBestFood, resolveCatalogMatch, scoreFoodMatch } from './foodMatch'
 import { defaultMealTypeForNow } from './labels'
 import { isComplexMealText } from './mealComplexity'
@@ -19,6 +19,7 @@ type Segment = {
   raw: string
   name: string
   grams: number | null
+  pieces: number | null
 }
 
 type AddonRule = {
@@ -64,8 +65,16 @@ function restoreDecimals(text: string): string {
 
 const GRAM_UNIT = '(?:грамм(?:а|ов)?|гр|г|мл|ml|g)'
 const KG_UNIT = '(?:кг|kg)'
+const PIECE_UNIT = '(?:шт\\.?|штук(?:и|а)?)'
 const APPROX_PREFIX = /^(?:около|примерно|где[- ]?то|порядка|~)\s+/iu
 const APPROX_MID = /\s+(?:примерно|около|где[- ]?то)\s+/iu
+
+export type MealQuantity = {
+  name: string
+  grams: number | null
+  /** «2 шт» / «2 яйца» — count of catalog portions. */
+  pieces: number | null
+}
 
 function toGrams(value: number, unit: string): number {
   return /кг|kg/i.test(unit) ? round1(value * 1000) : value
@@ -75,10 +84,32 @@ function stripApproxWords(text: string): string {
   return text.replace(APPROX_PREFIX, '').replace(APPROX_MID, ' ').replace(/\s+/g, ' ').trim()
 }
 
-/** «творог 200 г» / «200 г творога» / «0.2 кг творога». */
-export function extractMealGrams(part: string): { name: string; grams: number | null } {
+function parsePieceCount(raw: string): number | null {
+  const n = Number(raw.replace(',', '.'))
+  if (!Number.isFinite(n) || n <= 0 || n > 99) return null
+  return Math.round(n * 10) / 10
+}
+
+/** Resolve extracted quantity to grams once the catalog (or name default) is known. */
+export function mealQuantityToGrams(
+  qty: Pick<MealQuantity, 'grams' | 'pieces'>,
+  food: Parameters<typeof portionSizeGrams>[0],
+  nameHint?: string,
+): number {
+  if (qty.grams != null && qty.grams > 0) return qty.grams
+  const portion = portionSizeGrams(food, nameHint)
+  if (qty.pieces != null && qty.pieces > 0) {
+    return Math.round(qty.pieces * portion * 10) / 10
+  }
+  return portion
+}
+
+/**
+ * «творог 200 г» / «200 г творога» / «яйца 2 шт» / «2 шт яйца» / «2 яйца».
+ */
+export function extractMealGrams(part: string): MealQuantity {
   const text = stripApproxWords(part.trim())
-  if (!text) return { name: '', grams: null }
+  if (!text) return { name: '', grams: null, pieces: null }
 
   const unit = `(?:${GRAM_UNIT}|${KG_UNIT})`
 
@@ -89,7 +120,9 @@ export function extractMealGrams(part: string): { name: string; grams: number | 
     const raw = Number(trailing[2].replace(',', '.'))
     const grams = toGrams(raw, trailing[3])
     const name = trailing[1].trim()
-    if (name && Number.isFinite(grams) && grams > 0) return { name, grams }
+    if (name && Number.isFinite(grams) && grams > 0) {
+      return { name, grams, pieces: null }
+    }
   }
 
   const leading = text.match(
@@ -99,10 +132,40 @@ export function extractMealGrams(part: string): { name: string; grams: number | 
     const raw = Number(leading[1].replace(',', '.'))
     const grams = toGrams(raw, leading[2])
     const name = leading[3].trim()
-    if (name && Number.isFinite(grams) && grams > 0) return { name, grams }
+    if (name && Number.isFinite(grams) && grams > 0) {
+      return { name, grams, pieces: null }
+    }
   }
 
-  return { name: text, grams: null }
+  const trailingPieces = text.match(
+    new RegExp(`^(.*?)\\s+(\\d+(?:[.,]\\d+)?)\\s*(${PIECE_UNIT})\\s*$`, 'iu'),
+  )
+  if (trailingPieces) {
+    const pieces = parsePieceCount(trailingPieces[2])
+    const name = trailingPieces[1].trim()
+    if (name && pieces != null) return { name, grams: null, pieces }
+  }
+
+  const leadingPieces = text.match(
+    new RegExp(`^(\\d+(?:[.,]\\d+)?)\\s*(${PIECE_UNIT})\\s+(.+)$`, 'iu'),
+  )
+  if (leadingPieces) {
+    const pieces = parsePieceCount(leadingPieces[1])
+    const name = leadingPieces[3].trim()
+    if (name && pieces != null) return { name, grams: null, pieces }
+  }
+
+  // «2 яйца» / «3 банана» — leading integer without unit (not «2% молоко»).
+  const leadingCount = text.match(/^(\d{1,2})\s+(\p{L}.*)$/u)
+  if (leadingCount) {
+    const pieces = parsePieceCount(leadingCount[1])
+    const name = leadingCount[2].trim()
+    if (pieces != null && pieces <= 30 && name) {
+      return { name, grams: null, pieces }
+    }
+  }
+
+  return { name: text, grams: null, pieces: null }
 }
 
 function extractGrams(part: string): { name: string; grams: number | null } {
@@ -144,8 +207,13 @@ function expandWithParts(seg: Segment): Segment[] {
     const baseGrams = round1(seg.grams - addonGrams)
     if (baseGrams <= 0) return [seg]
     return [
-      { raw: baseName, name: baseName, grams: baseGrams },
-      { raw: `${addon.name} ${addonGrams} г`, name: addon.name, grams: addonGrams },
+      { raw: baseName, name: baseName, grams: baseGrams, pieces: null },
+      {
+        raw: `${addon.name} ${addonGrams} г`,
+        name: addon.name,
+        grams: addonGrams,
+        pieces: null,
+      },
     ]
   }
 
@@ -155,11 +223,13 @@ function expandWithParts(seg: Segment): Segment[] {
       name: baseName,
       // null → toItem uses catalog portionGrams when available
       grams: null,
+      pieces: seg.pieces,
     },
     {
       raw: `${addon.name} ${addon.grams} г`,
       name: addon.name,
       grams: addon.grams,
+      pieces: null,
     },
   ]
 }
@@ -192,15 +262,15 @@ function splitSegments(text: string, foods: FoodRef[] = []): Segment[] {
   const chunks = andParts ?? splitList(text)
   const segments: Segment[] = []
   for (const raw of chunks) {
-    const { name, grams } = extractGrams(raw)
+    const { name, grams, pieces } = extractGrams(raw)
     // Keep only a strong full-phrase catalog hit (e.g. dish «Кофе с молоком»).
     // Weak base hits («Кофе» for «кофе с молоком») must still expand add-ons.
     const matched = name && foods.length > 0 ? findBestFood(name, foods, 70) : null
     if (matched && scoreFoodMatch(name, matched) >= 88) {
-      segments.push({ raw, name, grams })
+      segments.push({ raw, name, grams, pieces })
       continue
     }
-    segments.push(...expandWithParts({ raw, name, grams }))
+    segments.push(...expandWithParts({ raw, name, grams, pieces }))
   }
   return segments
 }
@@ -210,12 +280,13 @@ function toItem(
   grams: number | null,
   foods: FoodRef[],
   eatingOut: boolean,
+  pieces: number | null = null,
 ): MealItem {
   if (!eatingOut) {
     const resolved = resolveCatalogMatch(name, foods, { minScore: 70 })
     if (resolved.kind === 'match') {
       const matched = resolved.food
-      const g = grams != null && grams > 0 ? grams : defaultFoodGrams(matched)
+      const g = mealQuantityToGrams({ grams, pieces }, matched, matched.name)
       const macros = scalePer100g(matched.per100g, g)
       return {
         name: matched.name,
@@ -229,9 +300,11 @@ function toItem(
   const g =
     grams != null && grams > 0
       ? grams
-      : eatingOut
-        ? restaurantPortionGrams(name)
-        : defaultGramsForBase(name)
+      : pieces != null && pieces > 0
+        ? mealQuantityToGrams({ grams: null, pieces }, null, name)
+        : eatingOut
+          ? restaurantPortionGrams(name)
+          : defaultGramsForBase(name)
   return unmatchedMealItem(name, g)
 }
 
@@ -247,15 +320,15 @@ function tryMatchWholeFood(
   if (/[,;\n]/.test(text)) return null
 
   const collapsed = text.replace(/\s+/g, ' ').trim()
-  const { name, grams } = extractGrams(collapsed)
-  if (!name) return null
+  const qty = extractGrams(collapsed)
+  if (!qty.name) return null
 
   // Prefer dishes / longer names — lower min score for near-exact titles
-  const resolved = resolveCatalogMatch(name, foods, { minScore: 70 })
+  const resolved = resolveCatalogMatch(qty.name, foods, { minScore: 70 })
   if (resolved.kind !== 'match') return null
   const matched = resolved.food
 
-  const g = grams ?? defaultFoodGrams(matched)
+  const g = mealQuantityToGrams(qty, matched, matched.name)
   const macros = scalePer100g(matched.per100g, g)
   const item: MealItem = {
     name: matched.name,
@@ -289,7 +362,13 @@ function parseAsSingleDish(
   const extracted = extractGrams(collapsed)
   const rawName = extracted.name || collapsed
   const grams =
-    extracted.grams ?? (eatingOut ? restaurantPortionGrams(rawName) : DEFAULT_GRAMS)
+    extracted.grams != null && extracted.grams > 0
+      ? extracted.grams
+      : extracted.pieces != null && extracted.pieces > 0
+        ? mealQuantityToGrams(extracted, null, rawName)
+        : eatingOut
+          ? restaurantPortionGrams(rawName)
+          : DEFAULT_GRAMS
 
   let name = rawName
   const cut = rawName.search(/,\s*заправка|,?\s*украшен/i)
@@ -300,7 +379,7 @@ function parseAsSingleDish(
   const whole = tryMatchWholeFood(collapsed, foods, mealType, false)
   if (whole) return { ...whole, eatingOut, isApproximate: eatingOut || whole.isApproximate }
 
-  const item = toItem(name, grams, foods, true)
+  const item = toItem(name, grams, foods, true, extracted.pieces)
   const unmatched = item.source === 'unknown'
   return {
     mealType: mealType ?? defaultMealTypeForNow(),
@@ -333,13 +412,13 @@ export function parseMealLocal(
 
   const segments = eatingOut
     ? splitList(cleaned).map((raw) => {
-        const { name, grams } = extractGrams(raw)
-        return { raw, name, grams }
+        const { name, grams, pieces } = extractGrams(raw)
+        return { raw, name, grams, pieces }
       })
     : splitSegments(cleaned, foods)
 
   const items: MealItem[] = segments.map((seg) =>
-    toItem(seg.name, seg.grams, foods, eatingOut),
+    toItem(seg.name, seg.grams, foods, eatingOut, seg.pieces),
   )
 
   const expanded =

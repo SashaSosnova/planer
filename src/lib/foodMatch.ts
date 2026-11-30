@@ -20,6 +20,10 @@ const UNIT_TOKENS = new Set([
   'g',
   'кг',
   'kg',
+  'шт',
+  'штук',
+  'штуки',
+  'штука',
 ])
 
 function tokens(s: string): string[] {
@@ -298,6 +302,11 @@ const DEFAULT_CANDIDATE_FLOOR = 55
 export const RELATED_CANDIDATE_FLOOR = 40
 /** Scores at/above this can auto-match; related stays strictly below. */
 const RELATED_MAX_SCORE = 70
+/**
+ * Unique hit must reach this to bind silently (exact / alias / inflection).
+ * Head-stem variants (~72) stay below → ask the user instead of guessing.
+ */
+const AUTO_MATCH_MIN = 90
 
 /**
  * Soft related: short query appears as a *non-head* token of another product
@@ -343,8 +352,9 @@ export function findRelatedFoodCandidates(
 
 /**
  * Resolve a free-text food name against the catalog.
- * - exact / clear winner → match
- * - several close variants («творог» → 0,1% / 5%) → ambiguous (caller shows pick UI)
+ * - unique exact / inflection → match
+ * - several suitable hits («творог» → обычный / 0,1% / 5%) → ambiguous (pick UI)
+ * - single fuzzy head-stem hit → ambiguous (confirm, don't silent-bind)
  * - nothing usable → none
  */
 export function resolveCatalogMatch(
@@ -366,18 +376,25 @@ export function resolveCatalogMatch(
   if (candidates.length === 0) return { kind: 'none' }
 
   const best = candidates[0]!
-  // Near-exact label: auto-pick even if cousins are close.
-  if (best.score >= 94) {
+  // Every hit strong enough to be a real choice for this query.
+  const strong = candidates.filter((c) => c.score >= minScore)
+  if (strong.length >= 2) {
+    return { kind: 'ambiguous', candidates: strong, query }
+  }
+
+  // Unique near-exact / clear inflection — safe to bind.
+  if (best.score >= AUTO_MATCH_MIN) {
     return { kind: 'match', food: best.food, score: best.score }
+  }
+
+  // Unique fuzzy (e.g. only «Творог мягкий 5%» for «творог») — ask to confirm.
+  if (best.score >= minScore) {
+    return { kind: 'ambiguous', candidates: strong.length > 0 ? strong : [best], query }
   }
 
   const close = candidates.filter((c) => c.score >= best.score - gap)
   if (close.length >= 2 && best.score >= floor) {
     return { kind: 'ambiguous', candidates: close, query }
-  }
-
-  if (best.score >= minScore) {
-    return { kind: 'match', food: best.food, score: best.score }
   }
 
   return { kind: 'none' }

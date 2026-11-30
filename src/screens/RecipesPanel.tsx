@@ -144,7 +144,7 @@ export function RecipesPanel({ data, onSave, onDelete }: Props) {
   const firstAmbiguousIndex = (ingredients: RecipeIngredientLine[]) =>
     ingredients.findIndex((ing) => {
       if (ing.source === 'library' || !ing.name.trim()) return false
-      return catalogPickGroups(ing.name, catalogFoods).primary.length >= 2
+      return catalogPickGroups(ing.name, catalogFoods).primary.length >= 1
     })
 
   const collapseIngredient = () => {
@@ -565,7 +565,7 @@ export function RecipesPanel({ data, onSave, onDelete }: Props) {
                 const pickGroups = fromLibrary
                   ? { primary: [] as FoodItem[], related: [] as FoodItem[] }
                   : catalogPickGroups(ing.name, catalogFoods)
-                const needsPick = !fromLibrary && pickGroups.primary.length >= 2
+                const needsPick = !fromLibrary && pickGroups.primary.length >= 1
                 const hasRelated = !fromLibrary && pickGroups.related.length > 0
                 const replacing = replacingIndex === index
                 const showPickPanel =
@@ -684,7 +684,11 @@ export function RecipesPanel({ data, onSave, onDelete }: Props) {
                       <div className="draft-pick-panel">
                         {needsPick && (
                           <>
-                            <p className="draft-pick-title">В каталоге несколько вариантов</p>
+                            <p className="draft-pick-title">
+                              {pickGroups.primary.length > 1
+                                ? 'В каталоге несколько вариантов'
+                                : 'Похожий продукт в каталоге'}
+                            </p>
                             <ul className="draft-food-list">
                               {pickGroups.primary.map((food) => (
                                 <li key={food.id}>

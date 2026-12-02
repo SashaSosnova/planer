@@ -8,7 +8,6 @@ import androidx.health.connect.client.records.MealType as HcMealType
 import androidx.health.connect.client.records.NutritionRecord
 import androidx.health.connect.client.records.WeightRecord
 import androidx.health.connect.client.records.metadata.Metadata
-import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
 import androidx.health.connect.client.units.Energy
 import androidx.health.connect.client.units.Mass
@@ -198,8 +197,7 @@ class HealthExportPlugin : Plugin() {
                 val time = Instant.parse(timeIso)
                 client.deleteRecords(
                     WeightRecord::class,
-                    timeRangeStart = time,
-                    timeRangeEnd = time.plusSeconds(1),
+                    TimeRangeFilter.between(time, time.plusSeconds(1)),
                 )
                 call.resolve()
             } catch (e: Exception) {
@@ -224,23 +222,17 @@ class HealthExportPlugin : Plugin() {
                 val start = Instant.parse(startIso)
                 val end = Instant.parse(endIso)
                 if (!clientRecordId.isNullOrBlank()) {
-                    val existing = client.readRecords(
-                        ReadRecordsRequest(
-                            recordType = NutritionRecord::class,
-                            timeRangeFilter = TimeRangeFilter.between(start.minusSeconds(60), end.plusSeconds(60)),
-                        ),
-                    ).records.filter { it.metadata.clientRecordId == clientRecordId }
-                    if (existing.isNotEmpty()) {
-                        client.deleteRecords(existing.map { it.metadata.id })
-                        call.resolve()
-                        return@launch
-                    }
+                    client.deleteRecords(
+                        NutritionRecord::class,
+                        recordIdsList = emptyList(),
+                        clientRecordIdsList = listOf(clientRecordId),
+                    )
+                } else {
+                    client.deleteRecords(
+                        NutritionRecord::class,
+                        TimeRangeFilter.between(start, end),
+                    )
                 }
-                client.deleteRecords(
-                    NutritionRecord::class,
-                    timeRangeStart = start,
-                    timeRangeEnd = end,
-                )
                 call.resolve()
             } catch (e: Exception) {
                 call.reject("Failed to delete nutrition from Health Connect.", null, e)

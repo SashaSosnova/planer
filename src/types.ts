@@ -65,6 +65,8 @@ export type FoodItem = {
   portionGrams?: number
   /** Id блюда в репозитории menu (для синхронизации рецептов). */
   menuId?: string
+  /** EAN/UPC when imported from a barcode scan. */
+  barcode?: string
 }
 
 export type MealItemSource = 'library' | 'estimate' | 'unknown'

@@ -112,6 +112,7 @@ export function sanitizeFood(raw: unknown): FoodItem | null {
       ? Math.round(portionRaw * 10) / 10
       : undefined
   const menuId = String(f.menuId ?? '').trim()
+  const barcode = String(f.barcode ?? '').replace(/\D/g, '')
   return {
     id,
     name,
@@ -124,6 +125,7 @@ export function sanitizeFood(raw: unknown): FoodItem | null {
     ...(category ? { category } : {}),
     ...(portionGrams != null ? { portionGrams } : {}),
     ...(menuId ? { menuId } : {}),
+    ...(barcode.length >= 8 ? { barcode } : {}),
   }
 }
 

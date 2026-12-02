@@ -30,6 +30,13 @@ import {
   SEED_SPICE_PRODUCTS_KEY,
 } from '../lib/seedSpiceProducts'
 import { parseTelegramImportBundle } from '../lib/tgImport'
+import {
+  exportMealToHealth,
+  exportWeightToHealth,
+  queueHealthExport,
+  removeMealFromHealth,
+  removeWeightFromHealth,
+} from '../lib/healthExport'
 import { applyKnownWeightFixes } from '../lib/weightCleanup'
 import {
   foodsToCopyIntoShared,
@@ -351,6 +358,8 @@ export function useAppData() {
       const id = input.id ?? newId()
       const existing = input.id ? data.foods.find((f) => f.id === input.id) : undefined
       const menuId = input.menuId?.trim() || existing?.menuId
+      const barcodeDigits = (input.barcode ?? existing?.barcode ?? '').replace(/\D/g, '')
+      const barcode = barcodeDigits.length >= 8 ? barcodeDigits : undefined
       suppressedFoodIds.current.delete(id)
       const item: FoodItem = {
         id,
@@ -364,6 +373,7 @@ export function useAppData() {
         ...(category ? { category } : {}),
         ...(portionGrams != null ? { portionGrams } : {}),
         ...(menuId ? { menuId } : {}),
+        ...(barcode ? { barcode } : {}),
       }
       if (useCloud && uid) {
         // merge:true keeps stale fields unless we explicitly clear them
@@ -375,6 +385,7 @@ export function useAppData() {
           category: category || null,
           portionGrams: portionGrams ?? null,
           menuId: menuId || null,
+          barcode: barcode || null,
           recipe: recipe
             ? {
                 ...recipe,
@@ -437,6 +448,7 @@ export function useAppData() {
         ...prev,
         meals: [...prev.meals.filter((m) => m.id !== meal.id), meal],
       }))
+      queueHealthExport(() => exportMealToHealth(meal))
       return meal
     },
     [data.meals, persistLocal, uid, useCloud],
@@ -444,10 +456,12 @@ export function useAppData() {
 
   const deleteMeal = useCallback(
     async (id: string) => {
+      const existing = data.meals.find((m) => m.id === id)
       if (useCloud && uid) await removeDoc(uid, 'meals', id)
       persistLocal((prev) => ({ ...prev, meals: prev.meals.filter((m) => m.id !== id) }))
+      if (existing) queueHealthExport(() => removeMealFromHealth(existing))
     },
-    [persistLocal, uid, useCloud],
+    [data.meals, persistLocal, uid, useCloud],
   )
 
   const saveWeight = useCallback(
@@ -467,6 +481,7 @@ export function useAppData() {
         ...prev,
         weights: [...prev.weights.filter((w) => w.date !== date), entry],
       }))
+      queueHealthExport(() => exportWeightToHealth(entry))
       return entry
     },
     [data.weights, persistLocal, uid, useCloud],
@@ -474,13 +489,15 @@ export function useAppData() {
 
   const deleteWeight = useCallback(
     async (id: string) => {
+      const existing = data.weights.find((w) => w.id === id)
       if (useCloud && uid) await removeDoc(uid, 'weights', id)
       persistLocal((prev) => ({
         ...prev,
         weights: prev.weights.filter((w) => w.id !== id),
       }))
+      if (existing) queueHealthExport(() => removeWeightFromHealth(existing))
     },
-    [persistLocal, uid, useCloud],
+    [data.weights, persistLocal, uid, useCloud],
   )
 
   const deleteMeasurement = useCallback(

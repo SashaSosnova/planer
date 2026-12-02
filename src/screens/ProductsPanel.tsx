@@ -3,6 +3,12 @@ import { CatalogSections } from '../components/CatalogSections'
 import { CategorySelect } from '../components/CategorySelect'
 import { PlusIcon } from '../components/PlusIcon'
 import { TrashIcon } from '../components/TrashIcon'
+import {
+  isBarcodeLookupConfigured,
+  lookupBarcodeProduct,
+  type BarcodeProductHit,
+} from '../lib/barcodeLookup'
+import { isBarcodeScanSupported, scanProductBarcode } from '../lib/barcodeScan'
 import { generateAliases } from '../lib/foodAliases'
 import {
   groupByFoodCategory,
@@ -23,6 +29,20 @@ import {
 } from '../lib/parseFoodLabel'
 import { scalePer100g } from '../lib/nutrition'
 import type { AppData, FoodItem, MacroSet } from '../types'
+
+function parsePackageGrams(pkg: string | undefined): number | undefined {
+  if (!pkg) return undefined
+  const m = pkg.replace(',', '.').match(/(\d+(?:\.\d+)?)\s*(г|g|гр)\b/i)
+  if (!m) return undefined
+  const n = Number(m[1])
+  return Number.isFinite(n) && n > 0 && n <= 5000 ? Math.round(n * 10) / 10 : undefined
+}
+
+function sourceLabel(source: BarcodeProductHit['source']): string {
+  if (source === 'lenta') return 'Лента'
+  if (source === 'samokat') return 'Самокат'
+  return 'Open Food Facts'
+}
 
 type KbjuBasis = 'per100' | 'portion'
 
@@ -383,8 +403,14 @@ export function ProductsPanel({ data, onSave, onDelete }: Props) {
   const [textImport, setTextImport] = useState(false)
   const [importText, setImportText] = useState('')
   const [reviewRows, setReviewRows] = useState<ReviewRow[] | null>(null)
+  const [barcode, setBarcode] = useState('')
+  const [barcodeDraft, setBarcodeDraft] = useState('')
+  const [showBarcodeEntry, setShowBarcodeEntry] = useState(false)
+  const [scanBusy, setScanBusy] = useState(false)
   const galleryRef = useRef<HTMLInputElement>(null)
   const cameraRef = useRef<HTMLInputElement>(null)
+  const scanSupported = isBarcodeScanSupported()
+  const lookupReady = isBarcodeLookupConfigured()
 
   const brands = useMemo(() => knownBrands(data.foods), [data.foods])
 
@@ -443,8 +469,79 @@ export function ProductsPanel({ data, onSave, onDelete }: Props) {
     setCategoryTouched(false)
     setPortion('')
     setKbjuBasis('per100')
+    setBarcode('')
+    setBarcodeDraft('')
+    setShowBarcodeEntry(false)
     setError(null)
     setInfo(null)
+  }
+
+  const applyBarcodeHit = (hit: BarcodeProductHit, note?: string) => {
+    setAdding(true)
+    setEditId(null)
+    setReviewRows(null)
+    setTextImport(false)
+    setShowBarcodeEntry(false)
+    setNameAndMaybeCategory(hit.name)
+    setBrand(hit.brand ?? '')
+    setKbjuBasis('per100')
+    setKbju(formatKbjuLine(hit.per100g))
+    const pkgGrams = parsePackageGrams(hit.package)
+    setPortion(pkgGrams != null ? String(pkgGrams) : '')
+    setBarcode(hit.barcode)
+    setBarcodeDraft(hit.barcode)
+    setInfo(
+      note ??
+        `${sourceLabel(hit.source)}: ${hit.per100g.kcal} ккал / 100 г. Проверьте и сохраните.`,
+    )
+  }
+
+  const lookupAndFill = async (code: string) => {
+    const digits = code.replace(/\D/g, '')
+    if (digits.length < 8) throw new Error('Штрихкод слишком короткий')
+    if (!lookupReady) throw new Error('Поиск по штрихкоду недоступен (нет Firebase)')
+    setScanBusy(true)
+    setError(null)
+    setInfo(null)
+    setPhotoStage('Ищу КБЖУ в Ленте…')
+    try {
+      const result = await lookupBarcodeProduct(digits)
+      if (!result.found || !result.product) {
+        setAdding(true)
+        setBarcode(digits)
+        setBarcodeDraft(digits)
+        setShowBarcodeEntry(true)
+        throw new Error(result.message ?? 'Продукт не найден')
+      }
+      applyBarcodeHit(result.product, result.message)
+    } finally {
+      setScanBusy(false)
+      setPhotoStage(null)
+    }
+  }
+
+  const onScanBarcode = async () => {
+    setError(null)
+    setInfo(null)
+    try {
+      if (scanSupported) {
+        setScanBusy(true)
+        const code = await scanProductBarcode()
+        setScanBusy(false)
+        if (!code) {
+          setInfo('Сканирование отменено')
+          return
+        }
+        await lookupAndFill(code)
+        return
+      }
+      setAdding(true)
+      setShowBarcodeEntry(true)
+      setInfo('Введите штрихкод вручную (сканер есть в Android-приложении).')
+    } catch (err) {
+      setScanBusy(false)
+      setError(err instanceof Error ? err.message : 'Ошибка сканера')
+    }
   }
 
   const switchKbjuBasis = (next: KbjuBasis) => {
@@ -511,6 +608,8 @@ export function ProductsPanel({ data, onSave, onDelete }: Props) {
     setBrand(food.brand ?? '')
     setCategory(resolveFoodCategory(food))
     setCategoryTouched(Boolean(food.category))
+    setBarcode(food.barcode ?? '')
+    setBarcodeDraft(food.barcode ?? '')
     setError(null)
     setInfo(null)
   }
@@ -536,6 +635,7 @@ export function ProductsPanel({ data, onSave, onDelete }: Props) {
           ? per100FromPortionMacros(entered, portionGrams)
           : entered
       const wasEdit = Boolean(editId)
+      const barcodeDigits = (barcode || barcodeDraft).replace(/\D/g, '')
       await onSave({
         id: editId ?? undefined,
         name,
@@ -545,6 +645,7 @@ export function ProductsPanel({ data, onSave, onDelete }: Props) {
         brand: brand.trim() || undefined,
         category,
         portionGrams: portionGrams ?? undefined,
+        barcode: barcodeDigits.length >= 8 ? barcodeDigits : undefined,
       })
       if (wasEdit) {
         closeEdit()
@@ -712,15 +813,81 @@ export function ProductsPanel({ data, onSave, onDelete }: Props) {
         </label>
         <button
           type="button"
+          className="ghost-btn"
+          onClick={() => void onScanBarcode()}
+          aria-label="Сканер штрихкода"
+          title="Сканер штрихкода"
+          disabled={photoBusy || scanBusy || busy}
+        >
+          {scanBusy ? '…' : 'Штрихкод'}
+        </button>
+        <button
+          type="button"
           className="primary-btn icon-cta"
           onClick={openAdd}
           aria-label="Новый продукт"
           title="Новый продукт"
-          disabled={photoBusy}
+          disabled={photoBusy || scanBusy}
         >
           <PlusIcon size={20} />
         </button>
       </div>
+
+      {showBarcodeEntry && adding && !reviewRows && !textImport && (
+        <div className="panel product-form-card">
+          <h2 className="subhead" style={{ marginTop: 0 }}>
+            Штрихкод
+          </h2>
+          <p className="muted small" style={{ margin: '0 0 8px' }}>
+            Ищем КБЖУ на 100 г в Ленте (Новосибирск). Самокат позже — нужен
+            личный вход.
+          </p>
+          <label className="field">
+            <span className="visually-hidden">Штрихкод</span>
+            <input
+              inputMode="numeric"
+              value={barcodeDraft}
+              onChange={(e) => setBarcodeDraft(e.target.value)}
+              placeholder="4600…"
+              disabled={scanBusy || busy}
+              autoComplete="off"
+            />
+          </label>
+          <div className="btn-row">
+            <button
+              type="button"
+              className="primary-btn"
+              disabled={scanBusy || busy || !barcodeDraft.trim()}
+              onClick={() => void lookupAndFill(barcodeDraft).catch((err) => {
+                setError(err instanceof Error ? err.message : 'Ошибка поиска')
+              })}
+            >
+              {scanBusy ? 'Ищу…' : 'Найти КБЖУ'}
+            </button>
+            {scanSupported && (
+              <button
+                type="button"
+                className="ghost-btn"
+                disabled={scanBusy || busy}
+                onClick={() => void onScanBarcode()}
+              >
+                Камера
+              </button>
+            )}
+            <button
+              type="button"
+              className="ghost-btn"
+              disabled={scanBusy || busy}
+              onClick={() => {
+                setShowBarcodeEntry(false)
+                if (!name.trim() && !kbju.trim()) closeAdd()
+              }}
+            >
+              Закрыть
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* No capture → gallery / system picker; capture → camera */}
       <input

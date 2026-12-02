@@ -2,6 +2,16 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { TrendChart, type ChartSeries } from '../components/TrendChart'
 import { TrashIcon } from '../components/TrashIcon'
 import { addDaysIso, formatRuDate, todayIso } from '../lib/date'
+import {
+  backfillHealthExport,
+  checkHealthExportAvailable,
+  disableHealthExport,
+  enableHealthExport,
+  hasHealthExportPermission,
+  isHealthExportEnabled,
+  isHealthExportSupported,
+  openHealthConnectSettings,
+} from '../lib/healthExport'
 import { formatKg } from '../lib/nutrition'
 import type { AppData, WeightEntry } from '../types'
 
@@ -35,6 +45,10 @@ export function WeightHistoryScreen({ data, onBack, onSave, onDelete }: Props) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const healthSupported = isHealthExportSupported()
+  const [exportOn, setExportOn] = useState(() => isHealthExportEnabled())
+  const [exportBusy, setExportBusy] = useState(false)
+  const [exportMsg, setExportMsg] = useState<string | null>(null)
 
   useEffect(() => {
     if (!editingId) return
@@ -43,6 +57,68 @@ export function WeightHistoryScreen({ data, onBack, onSave, onDelete }: Props) {
     el.focus()
     el.select()
   }, [editingId])
+
+  useEffect(() => {
+    if (!healthSupported || !exportOn) return
+    let cancelled = false
+    void (async () => {
+      const ok = await hasHealthExportPermission()
+      if (!cancelled && !ok) {
+        setExportOn(false)
+        disableHealthExport()
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [healthSupported, exportOn])
+
+  const toggleExport = async () => {
+    setExportBusy(true)
+    setExportMsg(null)
+    try {
+      if (exportOn) {
+        disableHealthExport()
+        setExportOn(false)
+        setExportMsg('Экспорт выключен.')
+        return
+      }
+      const available = await checkHealthExportAvailable()
+      if (!available.ok) {
+        setExportMsg(available.reason)
+        return
+      }
+      await enableHealthExport()
+      setExportOn(true)
+      setExportMsg(
+        'Готово. Новые вес и приёмы пищи уйдут в Health Connect → Samsung Health.',
+      )
+    } catch (err) {
+      setExportMsg(err instanceof Error ? err.message : 'Не удалось включить экспорт')
+    } finally {
+      setExportBusy(false)
+    }
+  }
+
+  const syncHistory = async () => {
+    setExportBusy(true)
+    setExportMsg(null)
+    try {
+      const result = await backfillHealthExport({
+        weights: data.weights,
+        meals: data.meals,
+        daysBack: 30,
+      })
+      setExportOn(true)
+      setExportMsg(
+        `Отправлено: вес ${result.weights}, приёмов ${result.meals}. Откройте Samsung Health для подтягивания.`,
+      )
+    } catch (err) {
+      setExportMsg(err instanceof Error ? err.message : 'Ошибка синхронизации')
+    } finally {
+      setExportBusy(false)
+    }
+  }
 
   const history = useMemo(
     () => [...data.weights].filter((w) => w.kg > 0).sort((a, b) => b.date.localeCompare(a.date)),
@@ -135,6 +211,48 @@ export function WeightHistoryScreen({ data, onBack, onSave, onDelete }: Props) {
                 : 'За этот период нет записей веса.'}
             </p>
           )}
+        </div>
+      )}
+
+      {healthSupported && (
+        <div className="panel steps-sync-block">
+          <h2 className="subhead" style={{ marginTop: 0 }}>
+            Samsung Health
+          </h2>
+          <p className="muted small" style={{ marginTop: 0 }}>
+            Planer → Health Connect → Samsung Health. Передаём только вес и
+            калории из еды. В Samsung Health включите обмен весом и питанием с
+            Health Connect.
+          </p>
+          <div className="btn-row">
+            <button
+              type="button"
+              className="primary-btn"
+              disabled={exportBusy}
+              onClick={() => void toggleExport()}
+            >
+              {exportBusy ? '…' : exportOn ? 'Выключить экспорт' : 'Включить экспорт'}
+            </button>
+            {exportOn && (
+              <button
+                type="button"
+                className="ghost-btn"
+                disabled={exportBusy}
+                onClick={() => void syncHistory()}
+              >
+                Синк 30 дней
+              </button>
+            )}
+            <button
+              type="button"
+              className="ghost-btn"
+              disabled={exportBusy}
+              onClick={() => void openHealthConnectSettings()}
+            >
+              Настройки
+            </button>
+          </div>
+          {exportMsg && <p className="form-msg">{exportMsg}</p>}
         </div>
       )}
 

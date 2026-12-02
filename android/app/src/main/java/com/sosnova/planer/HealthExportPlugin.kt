@@ -117,8 +117,8 @@ class HealthExportPlugin : Plugin() {
         pluginScope.launch {
             val client = clientOrReject(call) ?: return@launch
             try {
-                ensureWriteAccess(client)
-                val time = Instant.parse(timeIso)
+                ensureWeightWriteAccess(client)
+                val time = clampInstant(Instant.parse(timeIso))
                 val record = WeightRecord(
                     time = time,
                     zoneOffset = ZoneId.systemDefault().rules.getOffset(time),
@@ -131,7 +131,11 @@ class HealthExportPlugin : Plugin() {
                 client.insertRecords(listOf(record))
                 call.resolve()
             } catch (e: Exception) {
-                call.reject("Failed to save weight to Health Connect.", null, e)
+                call.reject(
+                    "Failed to save weight to Health Connect: ${e.message ?: e.javaClass.simpleName}",
+                    null,
+                    e,
+                )
             }
         }
     }
@@ -155,9 +159,8 @@ class HealthExportPlugin : Plugin() {
         pluginScope.launch {
             val client = clientOrReject(call) ?: return@launch
             try {
-                ensureWriteAccess(client)
-                val start = Instant.parse(startIso)
-                val end = Instant.parse(endIso)
+                ensureNutritionWriteAccess(client)
+                val (start, end) = clampInterval(Instant.parse(startIso), Instant.parse(endIso))
                 val offset = ZoneId.systemDefault().rules.getOffset(start)
                 val record = NutritionRecord(
                     startTime = start,
@@ -168,7 +171,7 @@ class HealthExportPlugin : Plugin() {
                     protein = protein?.let { Mass.grams(it.coerceAtLeast(0.0)) },
                     totalFat = fat?.let { Mass.grams(it.coerceAtLeast(0.0)) },
                     totalCarbohydrate = carbs?.let { Mass.grams(it.coerceAtLeast(0.0)) },
-                    name = name,
+                    name = name?.take(100),
                     mealType = mealType,
                     metadata = Metadata.manualEntry(
                         clientRecordId = clientRecordId,
@@ -178,7 +181,11 @@ class HealthExportPlugin : Plugin() {
                 client.insertRecords(listOf(record))
                 call.resolve()
             } catch (e: Exception) {
-                call.reject("Failed to save nutrition to Health Connect.", null, e)
+                call.reject(
+                    "Failed to save nutrition to Health Connect: ${e.message ?: e.javaClass.simpleName}",
+                    null,
+                    e,
+                )
             }
         }
     }
@@ -193,15 +200,19 @@ class HealthExportPlugin : Plugin() {
         pluginScope.launch {
             val client = clientOrReject(call) ?: return@launch
             try {
-                ensureWriteAccess(client)
-                val time = Instant.parse(timeIso)
+                ensureWeightWriteAccess(client)
+                val time = clampInstant(Instant.parse(timeIso))
                 client.deleteRecords(
                     WeightRecord::class,
                     TimeRangeFilter.between(time, time.plusSeconds(1)),
                 )
                 call.resolve()
             } catch (e: Exception) {
-                call.reject("Failed to delete weight from Health Connect.", null, e)
+                call.reject(
+                    "Failed to delete weight from Health Connect: ${e.message ?: e.javaClass.simpleName}",
+                    null,
+                    e,
+                )
             }
         }
     }
@@ -218,9 +229,8 @@ class HealthExportPlugin : Plugin() {
         pluginScope.launch {
             val client = clientOrReject(call) ?: return@launch
             try {
-                ensureWriteAccess(client)
-                val start = Instant.parse(startIso)
-                val end = Instant.parse(endIso)
+                ensureNutritionWriteAccess(client)
+                val (start, end) = clampInterval(Instant.parse(startIso), Instant.parse(endIso))
                 if (!clientRecordId.isNullOrBlank()) {
                     client.deleteRecords(
                         NutritionRecord::class,
@@ -235,16 +245,46 @@ class HealthExportPlugin : Plugin() {
                 }
                 call.resolve()
             } catch (e: Exception) {
-                call.reject("Failed to delete nutrition from Health Connect.", null, e)
+                call.reject(
+                    "Failed to delete nutrition from Health Connect: ${e.message ?: e.javaClass.simpleName}",
+                    null,
+                    e,
+                )
             }
         }
     }
 
-    private suspend fun ensureWriteAccess(client: HealthConnectClient) {
+    private suspend fun ensureWeightWriteAccess(client: HealthConnectClient) {
+        val need = HealthPermission.getWritePermission(WeightRecord::class)
         val granted = client.permissionController.getGrantedPermissions()
-        if (!granted.containsAll(writePermissions)) {
-            throw IllegalStateException("Health Connect write permission not granted")
+        if (!granted.contains(need)) {
+            throw IllegalStateException("Нет разрешения WRITE_WEIGHT в Health Connect")
         }
+    }
+
+    private suspend fun ensureNutritionWriteAccess(client: HealthConnectClient) {
+        val need = HealthPermission.getWritePermission(NutritionRecord::class)
+        val granted = client.permissionController.getGrantedPermissions()
+        if (!granted.contains(need)) {
+            throw IllegalStateException("Нет разрешения WRITE_NUTRITION в Health Connect")
+        }
+    }
+
+    /** Health Connect rejects future timestamps. */
+    private fun clampInstant(value: Instant, now: Instant = Instant.now()): Instant =
+        if (value.isAfter(now)) now else value
+
+    private fun clampInterval(
+        startRaw: Instant,
+        endRaw: Instant,
+        now: Instant = Instant.now(),
+    ): Pair<Instant, Instant> {
+        var end = if (endRaw.isAfter(now)) now else endRaw
+        var start = if (startRaw.isAfter(end)) end.minusSeconds(60) else startRaw
+        if (!start.isBefore(end)) {
+            start = end.minusSeconds(60)
+        }
+        return start to end
     }
 
     private fun clientOrReject(call: PluginCall): HealthConnectClient? {

@@ -136,21 +136,43 @@ export async function ensureHealthExportPermission(): Promise<boolean> {
   return true
 }
 
+/** Health Connect rejects records timed in the future. */
+export function clampToNotFuture(date: Date, now = new Date()): Date {
+  return date.getTime() > now.getTime() ? new Date(now.getTime()) : date
+}
+
 /** Instant used for a day's weigh-in (local WEIGHT_EXPORT_HOUR). */
-export function weightExportInstant(date: string): Date {
+export function weightExportInstant(date: string, now = new Date()): Date {
   const [y, m, d] = date.split('-').map(Number)
-  return new Date(y!, (m ?? 1) - 1, d ?? 1, WEIGHT_EXPORT_HOUR, 0, 0, 0)
+  return clampToNotFuture(
+    new Date(y!, (m ?? 1) - 1, d ?? 1, WEIGHT_EXPORT_HOUR, 0, 0, 0),
+    now,
+  )
 }
 
 /** Start/end window for a meal NutritionRecord. */
-export function mealExportWindow(meal: Pick<Meal, 'date' | 'mealType'>): {
+export function mealExportWindow(
+  meal: Pick<Meal, 'date' | 'mealType'>,
+  now = new Date(),
+): {
   start: Date
   end: Date
 } {
   const [y, m, d] = meal.date.split('-').map(Number)
   const hour = MEAL_EXPORT_HOURS[meal.mealType] ?? 12
-  const start = new Date(y!, (m ?? 1) - 1, d ?? 1, hour, 0, 0, 0)
-  const end = new Date(start.getTime() + MEAL_DURATION_MINUTES * 60 * 1000)
+  let start = new Date(y!, (m ?? 1) - 1, d ?? 1, hour, 0, 0, 0)
+  let end = new Date(start.getTime() + MEAL_DURATION_MINUTES * 60 * 1000)
+  // HC forbids future timestamps — shift a “later today” meal back to now.
+  if (end.getTime() > now.getTime()) {
+    end = new Date(now.getTime())
+    start = new Date(end.getTime() - MEAL_DURATION_MINUTES * 60 * 1000)
+    // Keep the meal on its calendar day when possible.
+    const dayStart = new Date(y!, (m ?? 1) - 1, d ?? 1, 0, 0, 0, 0)
+    if (start.getTime() < dayStart.getTime()) start = dayStart
+    if (start.getTime() >= end.getTime()) {
+      start = new Date(end.getTime() - 60 * 1000)
+    }
+  }
   return { start, end }
 }
 

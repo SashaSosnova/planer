@@ -3,11 +3,7 @@ import { CatalogSections } from '../components/CatalogSections'
 import { CategorySelect } from '../components/CategorySelect'
 import { PlusIcon } from '../components/PlusIcon'
 import { TrashIcon } from '../components/TrashIcon'
-import {
-  isBarcodeLookupConfigured,
-  lookupBarcodeProduct,
-  type BarcodeProductHit,
-} from '../lib/barcodeLookup'
+import { lookupBarcodeProduct, type BarcodeProductHit } from '../lib/barcodeLookup'
 import { isBarcodeScanSupported, scanProductBarcode } from '../lib/barcodeScan'
 import { generateAliases } from '../lib/foodAliases'
 import {
@@ -410,7 +406,6 @@ export function ProductsPanel({ data, onSave, onDelete }: Props) {
   const galleryRef = useRef<HTMLInputElement>(null)
   const cameraRef = useRef<HTMLInputElement>(null)
   const scanSupported = isBarcodeScanSupported()
-  const lookupReady = isBarcodeLookupConfigured()
 
   const brands = useMemo(() => knownBrands(data.foods), [data.foods])
 
@@ -499,7 +494,6 @@ export function ProductsPanel({ data, onSave, onDelete }: Props) {
   const lookupAndFill = async (code: string) => {
     const digits = code.replace(/\D/g, '')
     if (digits.length < 8) throw new Error('Штрихкод слишком короткий')
-    if (!lookupReady) throw new Error('Поиск по штрихкоду недоступен (нет Firebase)')
     setScanBusy(true)
     setError(null)
     setInfo(null)
@@ -839,8 +833,8 @@ export function ProductsPanel({ data, onSave, onDelete }: Props) {
             Штрихкод
           </h2>
           <p className="muted small" style={{ margin: '0 0 8px' }}>
-            Ищем КБЖУ на 100 г в Ленте (Новосибирск). Самокат позже — нужен
-            личный вход.
+            Ищем КБЖУ на 100 г в Ленте (Новосибирск), иначе Open Food Facts.
+            Самокат позже — нужен личный вход.
           </p>
           <label className="field">
             <span className="visually-hidden">Штрихкод</span>

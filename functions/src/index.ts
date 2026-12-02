@@ -4,8 +4,6 @@ import { GoogleGenerativeAI } from '@google/generative-ai'
 import { onCall, HttpsError } from 'firebase-functions/v2/https'
 import { defineSecret } from 'firebase-functions/params'
 
-export { lookupBarcode } from './lookupBarcode'
-
 initializeApp()
 
 const geminiApiKey = defineSecret('GEMINI_API_KEY')

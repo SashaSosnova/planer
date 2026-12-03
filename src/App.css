@@ -2597,6 +2597,41 @@
   margin: 0;
 }
 
+.barcode-scan-btn {
+  border-color: color-mix(in srgb, var(--accent, #7d5f9c) 40%, var(--line));
+  background: color-mix(in srgb, var(--accent, #7d5f9c) 12%, var(--bg));
+  color: var(--ink);
+}
+
+.barcode-manual-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.barcode-manual-row input {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.barcode-link-panel {
+  margin-top: 4px;
+}
+
+.barcode-link-hit {
+  margin: 0;
+}
+
+.barcode-link-actions {
+  flex-wrap: wrap;
+}
+
+.barcode-link-actions .secondary-btn {
+  flex: 1 1 12rem;
+  text-align: left;
+}
+
 @keyframes dictation-pulse {
   50% {
     opacity: 0.45;

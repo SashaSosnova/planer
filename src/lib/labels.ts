@@ -107,3 +107,22 @@ export function mealRawTextFromItems(items: MealItem[]): string {
     .filter(Boolean)
     .join(', ')
 }
+
+function formatGramsForInput(grams: number): string {
+  if (!Number.isFinite(grams) || grams <= 0) return ''
+  const rounded = Math.round(grams * 10) / 10
+  return Number.isInteger(rounded) ? String(rounded) : String(rounded).replace('.', ',')
+}
+
+/** Restore the parse field from draft items — one product per line, with grams. */
+export function mealInputTextFromItems(items: MealItem[]): string {
+  return items
+    .map((i) => {
+      const name = i.name.trim()
+      if (!name) return ''
+      const g = formatGramsForInput(i.grams)
+      return g ? `${name} ${g} г` : name
+    })
+    .filter(Boolean)
+    .join('\n')
+}

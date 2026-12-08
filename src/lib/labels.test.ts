@@ -3,6 +3,7 @@ import {
   coerceMealType,
   extractMealTypeFromText,
   mealBodyText,
+  mealInputTextFromItems,
   mealPreviewText,
   nextMealType,
 } from './labels'
@@ -66,5 +67,17 @@ describe('mealPreviewText', () => {
 
   it('falls back to rawText when items are empty', () => {
     expect(mealPreviewText({ rawText: 'Завтрак\nомлет', items: [] })).toBe('омлет')
+  })
+})
+
+describe('mealInputTextFromItems', () => {
+  it('restores one product per line with grams', () => {
+    expect(
+      mealInputTextFromItems([
+        { name: 'Бульон говяжий', grams: 200, kcal: 0, protein: 0, fat: 0, carbs: 0, source: 'library' },
+        { name: 'Базилик', grams: 5, kcal: 0, protein: 0, fat: 0, carbs: 0, source: 'library' },
+        { name: 'Икра', grams: 30.5, kcal: 0, protein: 0, fat: 0, carbs: 0, source: 'library' },
+      ]),
+    ).toBe('Бульон говяжий 200 г\nБазилик 5 г\nИкра 30,5 г')
   })
 })

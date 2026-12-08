@@ -4,7 +4,9 @@ import {
   MealDraftEditor,
   catalogPickGroups,
   emptyMealItem,
+  foodMatchesCatalogQuery,
   mealItemFromFood,
+  normalizeCatalogQuery,
   patchDraft,
   removeDraftItem,
 } from '../components/MealDraftEditor'
@@ -14,6 +16,7 @@ import {
   MEAL_TYPE_LABELS,
   MEAL_TYPE_ORDER,
   extractMealTypeFromText,
+  mealInputTextFromItems,
   mealPreviewText,
   mealRawTextFromItems,
   nextMealType,
@@ -42,6 +45,7 @@ import { BarcodeIcon } from '../components/BarcodeIcon'
 import { CloseIcon } from '../components/CloseIcon'
 import { DateField } from '../components/DateField'
 import { MicIcon } from '../components/MicIcon'
+import { LibraryMenuIcon } from '../components/MoreMenuIcons'
 import {
   parsePackageGrams,
   resolveBarcodeForMeal,
@@ -131,6 +135,8 @@ export function AddMealScreen({
   const [scanBusy, setScanBusy] = useState(false)
   const [showBarcodeEntry, setShowBarcodeEntry] = useState(false)
   const [barcodeDraft, setBarcodeDraft] = useState('')
+  const [showCatalogPicker, setShowCatalogPicker] = useState(false)
+  const [catalogQuery, setCatalogQuery] = useState('')
   const [pendingBarcodeLink, setPendingBarcodeLink] = useState<PendingBarcodeLink | null>(
     null,
   )
@@ -139,17 +145,14 @@ export function AddMealScreen({
   viewRef.current = view
   const seedAppliedRef = useRef(false)
   const textAreaRef = useRef<HTMLTextAreaElement>(null)
-  /** Text that produced the current draft — edit only clears draft when it diverges. */
-  const parsedTextRef = useRef<string | null>(null)
   const applyRepeatMeal = (meal: Meal) => {
     const next = cloneMealAsDraft(meal)
     setDraft(next)
     setEatingOut(next.eatingOut)
     setMealType(next.mealType)
     setMealTypeTouched(true)
-    const body = meal.rawText || mealPreviewText(meal)
-    setText(body)
-    parsedTextRef.current = body
+    // List is already filled — keep the field free for additions.
+    setText('')
     setInfo(next.notes ?? null)
     setError(null)
   }
@@ -195,7 +198,6 @@ export function AddMealScreen({
     setMealTypeTouched(false)
     setDraft(null)
     setInfo(null)
-    parsedTextRef.current = null
     return true
   }
 
@@ -244,6 +246,7 @@ export function AddMealScreen({
     setError(null)
     setInfo(null)
     const base = text.trim()
+    const hasDraft = Boolean(draftRef.current?.items.some((i) => i.name.trim()))
     let heard = ''
     try {
       heard = await recognizeMealSpeech()
@@ -261,11 +264,14 @@ export function AddMealScreen({
     }
     const resolved = resolveSpokenMeal(trimmed)
     if (!resolved.text.trim()) {
-      setText([base, trimmed].filter(Boolean).join('\n'))
+      setText(hasDraft ? trimmed : [base, trimmed].filter(Boolean).join('\n'))
       setError('Не получилось разобрать продукты. Например: молоко 100 грамм, хлеб 20 грамм.')
       return
     }
-    const next = [base, resolved.text].filter(Boolean).join('\n')
+    // With an open draft, parse only the new phrase so the list is appended, not replaced.
+    const next = hasDraft
+      ? resolved.text
+      : [base, resolved.text].filter(Boolean).join('\n')
     const typeOverride = resolved.mealType && !mealTypeTouched ? resolved.mealType : undefined
     await runParse(next, typeOverride)
   }
@@ -285,7 +291,7 @@ export function AddMealScreen({
       setMealType(mealTypeOverride)
       setMealTypeTouched(true)
     }
-    if (sourceText != null) setText(sourceText)
+    const appending = Boolean(draftRef.current?.items.some((i) => i.name.trim()))
     try {
       const result = await parseMeal(raw, foodsRef, selectedType, eatingOut)
       const nextType = resolveDraftMealType({
@@ -295,14 +301,34 @@ export function AddMealScreen({
         parsedMealType: result.mealType,
         extractFromText: extractMealTypeFromText,
       })
-      setDraft({ ...result, mealType: nextType })
-      setEatingOut(result.eatingOut)
-      setMealType(nextType)
-      setMealTypeTouched(true)
-      const cleaned = extractMealTypeFromText(raw).cleaned
-      const nextText = cleaned && cleaned !== raw ? cleaned : raw
-      if (nextText !== raw) setText(nextText)
-      parsedTextRef.current = nextText
+      if (appending) {
+        setDraft((prev) => {
+          if (!prev) return { ...result, mealType: nextType }
+          const items = [...prev.items, ...result.items]
+          return {
+            ...prev,
+            items,
+            totals: sumMacros(items.filter((row) => row.name.trim())),
+            isApproximate: mealItemsAreApproximate(
+              prev.eatingOut || result.eatingOut,
+              items,
+            ),
+            eatingOut: prev.eatingOut || result.eatingOut,
+            notes: result.notes ?? prev.notes,
+            ...(mealTypeOverride ? { mealType: nextType } : {}),
+          }
+        })
+        if (mealTypeOverride) setMealType(nextType)
+        setEatingOut((prev) => prev || result.eatingOut)
+      } else {
+        setDraft({ ...result, mealType: nextType })
+        setEatingOut(result.eatingOut)
+        setMealType(nextType)
+        setMealTypeTouched(true)
+      }
+      // Draft list is the source of truth after parse — clear the field so the next
+      // "Добавить к списку" / dictation only brings new products (no wipe / no dupes).
+      setText('')
       if (result.notes && shouldShowParseNotes(result.parseSource)) setInfo(result.notes)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось разобрать')
@@ -454,9 +480,18 @@ export function AddMealScreen({
     setPendingBarcodeLink(null)
     setShowBarcodeEntry(false)
     setBarcodeDraft('')
-    setInfo(note ?? `«${food.name}» добавлен из штрихкода`)
+    setShowCatalogPicker(false)
+    setCatalogQuery('')
+    setInfo(note ?? `«${food.name}» добавлен`)
     setError(null)
   }
+
+  const catalogPickFoods = useMemo(() => {
+    const q = normalizeCatalogQuery(catalogQuery)
+    const list = [...data.foods]
+    const filtered = q ? list.filter((f) => foodMatchesCatalogQuery(f, q)) : list
+    return filtered.sort((a, b) => a.name.localeCompare(b.name, 'ru')).slice(0, 48)
+  }, [data.foods, catalogQuery])
 
   const foodInputFromExisting = (
     food: FoodItem,
@@ -643,16 +678,9 @@ export function AddMealScreen({
             const selStart = el.selectionStart
             const selEnd = el.selectionEnd
             setText(value)
-            // Only tear down draft when the source text actually changed after parse.
-            // Clearing draft mid-keystroke remounts a large panel and resets the caret
-            // (typing appears reversed) in WebKit/Electron.
-            if (draft != null && value !== parsedTextRef.current) {
-              setDraft(null)
-              setInfo(null)
-              parsedTextRef.current = null
-            }
+            // Keep the calculated list when typing more — "Добавить к списку" appends.
             const hinted = extractMealTypeFromText(value).mealType
-            if (hinted) {
+            if (hinted && !draft) {
               setMealType(hinted)
               setMealTypeTouched(false)
             }
@@ -668,7 +696,7 @@ export function AddMealScreen({
               }
             })
           }}
-          placeholder={'Творог 200 г\nЯблоко 100 г\n...'}
+          placeholder={draft ? 'Ещё продукты' : 'Творог 200 г\nЯблоко 100 г\n...'}
           aria-label="Что было съедено и сколько граммов"
           readOnly={listening}
         />
@@ -681,7 +709,7 @@ export function AddMealScreen({
           disabled={busy || listening || scanBusy || !text.trim()}
           onClick={() => void runParse()}
         >
-          {busy ? 'Считаю…' : 'Рассчитать'}
+          {busy ? 'Считаю…' : draft ? 'Добавить к списку' : 'Рассчитать'}
         </button>
         <button
           type="button"
@@ -700,12 +728,94 @@ export function AddMealScreen({
           disabled={busy || listening || scanBusy}
           aria-label="Сканер штрихкода"
           title="Добавить продукт по штрихкоду"
-          onClick={() => void onScanBarcode()}
+          onClick={() => {
+            setShowCatalogPicker(false)
+            void onScanBarcode()
+          }}
         >
           <BarcodeIcon size={22} />
         </button>
+        <button
+          type="button"
+          className={`dictation-btn${showCatalogPicker ? ' listening' : ''}`}
+          disabled={busy || listening || scanBusy}
+          aria-pressed={showCatalogPicker}
+          aria-label="Из справочника"
+          title="Добавить продукт из справочника"
+          onClick={() => {
+            setShowBarcodeEntry(false)
+            setPendingBarcodeLink(null)
+            setShowCatalogPicker((open) => !open)
+            if (showCatalogPicker) setCatalogQuery('')
+          }}
+        >
+          <LibraryMenuIcon size={22} />
+        </button>
       </div>
       {listening && <p className="muted small dictation-hint">Говорите в открывшемся окне</p>}
+      {showCatalogPicker && (
+        <div className="draft-add-panel catalog-meal-picker">
+          <label className="field">
+            <span>Справочник</span>
+            <input
+              value={catalogQuery}
+              onChange={(e) => setCatalogQuery(e.target.value)}
+              placeholder="Найти продукт"
+              autoFocus
+              disabled={busy || listening || scanBusy}
+            />
+          </label>
+          <div className="draft-food-picker">
+            {data.foods.length === 0 ? (
+              <p className="muted small">Справочник пуст — добавьте продукты в каталоге.</p>
+            ) : catalogPickFoods.length === 0 ? (
+              <p className="muted small">Ничего не найдено.</p>
+            ) : (
+              <ul className="draft-food-list">
+                {catalogPickFoods.map((food) => (
+                  <li key={food.id}>
+                    <button
+                      type="button"
+                      className="draft-food-option"
+                      disabled={busy || listening || scanBusy}
+                      onClick={() =>
+                        appendFoodToDraft(food, `«${food.name}» добавлен из справочника`)
+                      }
+                    >
+                      <span className="food-row-title">
+                        <strong>{food.name}</strong>
+                        {food.brand && <span className="brand-chip">{food.brand}</span>}
+                      </span>
+                      <span className="muted small">
+                        {Math.round(food.per100g.kcal)} ккал / 100 г
+                        {food.portionGrams != null && food.portionGrams > 0
+                          ? ` · порция ${food.portionGrams} г → ${Math.round(scalePer100g(food.per100g, food.portionGrams).kcal)} ккал`
+                          : ''}
+                        {food.kind === 'dish' ? ' · блюдо' : ''}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <div className="btn-row draft-add-actions">
+            <button
+              type="button"
+              className="icon-btn sm"
+              disabled={busy || listening || scanBusy}
+              onClick={() => {
+                setShowCatalogPicker(false)
+                setCatalogQuery('')
+              }}
+              aria-label="Закрыть"
+              title="Закрыть"
+            >
+              <CloseIcon size={18} />
+            </button>
+          </div>
+        </div>
+      )}
       {showBarcodeEntry && (
         <div className="barcode-manual-row">
           <input
@@ -938,6 +1048,8 @@ export function AddMealScreen({
                 setEstimatingProduct(false)
               }
             }}
+            onScanBarcode={() => void onScanBarcode()}
+            scanBusy={scanBusy}
             onSaveToLibrary={(index) => void saveToLibrary(index)}
             savingFoodIndex={savingFoodIndex}
           />
@@ -960,8 +1072,12 @@ export function AddMealScreen({
               type="button"
               className="icon-btn"
               onClick={() => {
+                const kept = draft.items.filter((i) => i.name.trim())
+                if (kept.length > 0) {
+                  setText(mealInputTextFromItems(kept))
+                }
                 setDraft(null)
-                parsedTextRef.current = null
+                setInfo(null)
               }}
               aria-label="Закрыть"
               title="Закрыть"

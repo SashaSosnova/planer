@@ -6,6 +6,7 @@ import { applyDraftResolutionMeta, mealItemsAreApproximate, showPieceControls } 
 import { unmatchedMealItem } from '../lib/mealUnknown'
 import { round1, scalePer100g, sumMacros } from '../lib/nutrition'
 import type { AppData, FoodItem, MacroSet, MealItem, ParsedMealDraft } from '../types'
+import { BarcodeIcon } from './BarcodeIcon'
 import { CloseIcon } from './CloseIcon'
 import { DecimalInput } from './DecimalInput'
 import { LibraryMenuIcon } from './MoreMenuIcons'
@@ -449,6 +450,9 @@ type Props = {
   onAddFromFood?: (food: FoodItem) => void
   onEstimateProduct?: (text: string) => Promise<void>
   estimatingProduct?: boolean
+  /** Scan barcode and append a product to the draft list. */
+  onScanBarcode?: () => void | Promise<void>
+  scanBusy?: boolean
   /** Estimate КБЖУ for an unmatched / empty row in place. */
   onEstimateItem?: (index: number) => Promise<void>
   estimatingItemIndex?: number | null
@@ -467,6 +471,8 @@ export function MealDraftEditor({
   onAddFromFood,
   onEstimateProduct,
   estimatingProduct = false,
+  onScanBarcode,
+  scanBusy = false,
   onEstimateItem,
   estimatingItemIndex = null,
   onSaveToLibrary,
@@ -533,11 +539,9 @@ export function MealDraftEditor({
 
   const filteredFoods = useMemo(() => {
     const q = normalizeCatalogQuery(addQuery)
-    if (!q) return []
-    return [...data.foods]
-      .filter((f) => foodMatchesCatalogQuery(f, q))
-      .sort((a, b) => a.name.localeCompare(b.name, 'ru'))
-      .slice(0, 36)
+    const list = [...data.foods]
+    const filtered = q ? list.filter((f) => foodMatchesCatalogQuery(f, q)) : list
+    return filtered.sort((a, b) => a.name.localeCompare(b.name, 'ru')).slice(0, 48)
   }, [data.foods, addQuery])
 
   const replaceFilteredFoods = useMemo(() => {
@@ -629,7 +633,13 @@ export function MealDraftEditor({
     }
   }
 
-  const hasAddPanel = Boolean(onAddItem || onAddFromFood || onEstimateProduct)
+  const hasAddPanel = Boolean(onAddItem || onAddFromFood || onEstimateProduct || onScanBarcode)
+
+  const runScanBarcode = () => {
+    if (!onScanBarcode || estimatingProduct || scanBusy) return
+    closeAdd()
+    void onScanBarcode()
+  }
 
   return (
     <div className="draft-editor">
@@ -1119,23 +1129,40 @@ export function MealDraftEditor({
     </ul>
 
     {hasAddPanel && !addOpen && (
-      <button
-        type="button"
-        className="ghost-btn icon-cta draft-add-btn"
-        onClick={() => {
-          if (onAddFromFood || onEstimateProduct) {
-            setAddOpen(true)
-            setEstimateError(null)
-          } else {
-            onAddItem?.()
-            openItem(items.length)
-          }
-        }}
-        aria-label="Добавить продукт"
-        title="Добавить продукт"
-      >
-        <PlusIcon size={20} />
-      </button>
+      <div className="draft-add-row">
+        {(onAddItem || onAddFromFood || onEstimateProduct) && (
+          <button
+            type="button"
+            className="ghost-btn icon-cta draft-add-btn"
+            disabled={scanBusy}
+            onClick={() => {
+              if (onAddFromFood || onEstimateProduct) {
+                setAddOpen(true)
+                setEstimateError(null)
+              } else {
+                onAddItem?.()
+                openItem(items.length)
+              }
+            }}
+            aria-label="Добавить продукт"
+            title="Добавить продукт"
+          >
+            <PlusIcon size={20} />
+          </button>
+        )}
+        {onScanBarcode && (
+          <button
+            type="button"
+            className="dictation-btn barcode-scan-btn draft-add-btn"
+            disabled={estimatingProduct || scanBusy}
+            aria-label="Сканер штрихкода"
+            title="Добавить продукт по штрихкоду"
+            onClick={runScanBarcode}
+          >
+            <BarcodeIcon size={20} />
+          </button>
+        )}
+      </div>
     )}
 
     {addOpen && (
@@ -1153,9 +1180,11 @@ export function MealDraftEditor({
           />
         </label>
 
-        {onAddFromFood && addQuery.trim() && (
+        {onAddFromFood && (
           <div className="draft-food-picker">
-            {filteredFoods.length === 0 ? (
+            {data.foods.length === 0 ? (
+              <p className="muted small">Справочник пуст.</p>
+            ) : filteredFoods.length === 0 ? (
               <p className="muted small">Ничего не найдено в моих продуктах.</p>
             ) : (
               <ul className="draft-food-list">
@@ -1188,21 +1217,38 @@ export function MealDraftEditor({
             <button
               type="button"
               className="primary-btn"
-              disabled={!addQuery.trim() || estimatingProduct}
+              disabled={!addQuery.trim() || estimatingProduct || scanBusy}
               onClick={() => void runEstimate()}
             >
               {estimatingProduct ? 'Считаю…' : 'Рассчитать'}
             </button>
           )}
           {onAddItem && (
-            <button type="button" className="ghost-btn" disabled={estimatingProduct} onClick={addManual}>
+            <button
+              type="button"
+              className="ghost-btn"
+              disabled={estimatingProduct || scanBusy}
+              onClick={addManual}
+            >
               Вручную
+            </button>
+          )}
+          {onScanBarcode && (
+            <button
+              type="button"
+              className="dictation-btn barcode-scan-btn"
+              disabled={estimatingProduct || scanBusy}
+              aria-label="Сканер штрихкода"
+              title="Добавить по штрихкоду"
+              onClick={runScanBarcode}
+            >
+              <BarcodeIcon size={20} />
             </button>
           )}
           <button
             type="button"
             className="icon-btn sm"
-            disabled={estimatingProduct}
+            disabled={estimatingProduct || scanBusy}
             onClick={closeAdd}
             aria-label="Закрыть"
             title="Закрыть"

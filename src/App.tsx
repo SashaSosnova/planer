@@ -52,6 +52,7 @@ export default function App() {
     ready,
     mode,
     cloudError,
+    syncWaiting,
     uid,
     user,
     saveFood,
@@ -194,6 +195,11 @@ export default function App() {
           </p>
         )}
         {cloudError && !showOverlay && <p className="banner error">{cloudError}</p>}
+        {syncWaiting && mode !== 'local' && (
+          <p className="banner">
+            Сохранено на устройстве. Передам в базу, когда появится интернет.
+          </p>
+        )}
 
         <div className={showOverlay ? 'tab-panel hidden' : undefined} hidden={showOverlay}>
           <TodayScreen

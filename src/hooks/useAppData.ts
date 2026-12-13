@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { User } from 'firebase/auth'
-import { isFirebaseConfigured } from '../firebase'
+import { getFirebaseAuth, isFirebaseConfigured } from '../firebase'
 import { isAnonymousSuppressed, watchAuth } from '../lib/accountAuth'
 import { newId } from '../lib/date'
 import { generateAliases } from '../lib/foodAliases'
@@ -48,11 +48,22 @@ import {
   fetchPersonalFoods,
   removeCatalogFood,
   removeDoc,
+  runOutboxOp,
   subscribeCatalogFoods,
   subscribeUserData,
   upsertCatalogFood,
   upsertDoc,
 } from '../storage/cloudSync'
+import {
+  clearDiaryOutbox,
+  countOutbox,
+  enqueueOutbox,
+  flushOutbox,
+  isOfflineCloudError,
+  mergeCloudWithPending,
+  readOutbox,
+  type OutboxOp,
+} from '../storage/syncOutbox'
 import { emptyAppData, loadLocalData, saveLocalData } from '../storage/localStore'
 import type {
   AppData,
@@ -135,8 +146,16 @@ export function useAppData() {
     let unsubData: (() => void) | undefined
     let unsubCatalog: (() => void) | undefined
     let cancelled = false
+    let attachedUid: string | null = null
+
+    const reportCloudError = (err: unknown, fallback: string) => {
+      if (isOfflineCloudError(err)) return
+      setCloudError(err instanceof Error ? err.message : fallback)
+    }
 
     const attachUser = (authUser: User) => {
+      if (attachedUid === authUser.uid) return
+      attachedUid = authUser.uid
       const switched =
         prevUidRef.current != null && prevUidRef.current !== authUser.uid
       prevUidRef.current = authUser.uid
@@ -152,6 +171,7 @@ export function useAppData() {
           return next
         })
         cloudHydrated.current = new Set(CLOUD_KEYS)
+        clearDiaryOutbox()
         spiceProductsSeedStarted.current = false
         suppressedFoodIds.current = new Set()
         suppressedMeasureDates.current = new Set()
@@ -169,6 +189,7 @@ export function useAppData() {
         onData: (partial) => {
           setData((prev) => {
             const next: AppData = { ...prev }
+            const pending = readOutbox()
             for (const key of CLOUD_KEYS) {
               if (!(key in partial)) continue
               const cloudItems = partial[key]
@@ -181,7 +202,14 @@ export function useAppData() {
                   cloudItems as PeriodStart[],
                   suppressedPeriodDates.current,
                 )
-                Object.assign(next, { periodStarts: kept })
+                Object.assign(next, {
+                  periodStarts: mergeCloudWithPending(
+                    kept,
+                    localItems as PeriodStart[],
+                    pending,
+                    'periodStarts',
+                  ),
+                })
                 if (toUpload.length || toDelete.length) {
                   void Promise.all([
                     ...toUpload.map((item) =>
@@ -227,14 +255,28 @@ export function useAppData() {
                   (m) => !suppressedMeasureDates.current.has(m.date),
                 )
                 const { kept, droppedIds } = dedupeMeasurements(filtered)
-                Object.assign(next, { measurements: kept })
+                Object.assign(next, {
+                  measurements: mergeCloudWithPending(
+                    kept,
+                    prev.measurements,
+                    pending,
+                    'measurements',
+                  ),
+                })
                 if (droppedIds.length) {
                   void Promise.all(
                     droppedIds.map((id) => removeDoc(authUser.uid, 'measurements', id)),
                   )
                 }
               } else {
-                Object.assign(next, { [key]: cloudItems })
+                Object.assign(next, {
+                  [key]: mergeCloudWithPending(
+                    cloudItems as Array<{ id: string }>,
+                    localItems,
+                    pending,
+                    key as OutboxOp['collection'],
+                  ),
+                })
               }
             }
             saveLocalData(next)
@@ -242,7 +284,7 @@ export function useAppData() {
           })
         },
         onError: (err) => {
-          setCloudError(err instanceof Error ? err.message : 'Ошибка синхронизации')
+          reportCloudError(err, 'Ошибка синхронизации')
         },
       })
       unsubCatalog?.()
@@ -290,13 +332,19 @@ export function useAppData() {
                 }
               })()
             }
-            const next = { ...prev, foods }
+            const foodsKept = mergeCloudWithPending(
+              foods,
+              prev.foods,
+              readOutbox(),
+              'foods',
+            ).filter((f) => !suppressedFoodIds.current.has(f.id))
+            const next = { ...prev, foods: foodsKept }
             saveLocalData(next)
             return next
           })
         },
         onError: (err) => {
-          setCloudError(err instanceof Error ? err.message : 'Ошибка каталога')
+          reportCloudError(err, 'Ошибка каталога')
         },
       })
       setReady(true)
@@ -319,15 +367,29 @@ export function useAppData() {
           attachUser(u)
         } catch (err) {
           if (!cancelled) {
-            setCloudError(err instanceof Error ? err.message : 'Не удалось войти')
+            reportCloudError(err, 'Не удалось войти')
             setReady(true)
           }
         }
       })()
     })
 
+    const retryAuth = () => {
+      if (cancelled || attachedUid || isAnonymousSuppressed()) return
+      void (async () => {
+        try {
+          const u = getFirebaseAuth().currentUser ?? (await ensureAuth())
+          if (!cancelled && u) attachUser(u)
+        } catch (err) {
+          if (!cancelled) reportCloudError(err, 'Не удалось войти')
+        }
+      })()
+    }
+    window.addEventListener('online', retryAuth)
+
     return () => {
       cancelled = true
+      window.removeEventListener('online', retryAuth)
       unsubAuth()
       unsubData?.()
       unsubCatalog?.()
@@ -341,6 +403,34 @@ export function useAppData() {
       return next
     })
   }, [])
+
+  const uidRef = useRef<string | null>(uid)
+  uidRef.current = uid
+  const [syncWaiting, setSyncWaiting] = useState(() => countOutbox() > 0)
+
+  const queueCloud = useCallback((op: Omit<OutboxOp, 'key' | 'rev'>) => {
+    if (!isFirebaseConfigured()) return
+    enqueueOutbox(op)
+    const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+    if (offline || !uidRef.current) setSyncWaiting(true)
+    const current = uidRef.current
+    if (!current) return
+    void flushOutbox(current, runOutboxOp).finally(() => {
+      setSyncWaiting(countOutbox() > 0)
+    })
+  }, [])
+
+  useEffect(() => {
+    if (!uid || !isFirebaseConfigured()) return
+    const kick = () => {
+      void flushOutbox(uid, runOutboxOp).finally(() => {
+        setSyncWaiting(countOutbox() > 0)
+      })
+    }
+    window.addEventListener('online', kick)
+    kick()
+    return () => window.removeEventListener('online', kick)
+  }, [uid])
 
   const saveFood = useCallback(
     async (input: Omit<FoodItem, 'id' | 'updatedAt'> & { id?: string }) => {
@@ -375,10 +465,17 @@ export function useAppData() {
         ...(menuId ? { menuId } : {}),
         ...(barcode ? { barcode } : {}),
       }
-      if (useCloud && uid) {
-        // merge:true keeps stale fields unless we explicitly clear them
-        const recipe = item.recipe
-        await upsertCatalogFood(item.id, {
+      const recipe = item.recipe
+      persistLocal((prev) => ({
+        ...prev,
+        foods: [...prev.foods.filter((f) => f.id !== item.id), item],
+      }))
+      // merge:true keeps stale fields unless we explicitly clear them
+      queueCloud({
+        collection: 'foods',
+        id: item.id,
+        kind: 'upsert',
+        payload: {
           ...item,
           place: null, // legacy field retired → brand
           brand: brand || null,
@@ -393,24 +490,20 @@ export function useAppData() {
                 sourceText: recipe.sourceText ?? null,
               }
             : null,
-        })
-      }
-      persistLocal((prev) => ({
-        ...prev,
-        foods: [...prev.foods.filter((f) => f.id !== item.id), item],
-      }))
+        },
+      })
       return item
     },
-    [data.foods, persistLocal, uid, useCloud],
+    [data.foods, persistLocal, queueCloud],
   )
 
   const deleteFood = useCallback(
     async (id: string) => {
       suppressedFoodIds.current.add(id)
-      if (useCloud && uid) await removeCatalogFood(id)
       persistLocal((prev) => ({ ...prev, foods: prev.foods.filter((f) => f.id !== id) }))
+      queueCloud({ collection: 'foods', id, kind: 'delete' })
     },
-    [persistLocal, uid, useCloud],
+    [persistLocal, queueCloud],
   )
 
   const saveMeal = useCallback(
@@ -443,25 +536,25 @@ export function useAppData() {
         planned: false,
         createdAt,
       }
-      if (useCloud && uid) await upsertDoc(uid, 'meals', meal.id, { ...meal })
       persistLocal((prev) => ({
         ...prev,
         meals: [...prev.meals.filter((m) => m.id !== meal.id), meal],
       }))
+      queueCloud({ collection: 'meals', id: meal.id, kind: 'upsert', payload: { ...meal } })
       queueHealthExport(() => exportMealToHealth(meal))
       return meal
     },
-    [data.meals, persistLocal, uid, useCloud],
+    [data.meals, persistLocal, queueCloud],
   )
 
   const deleteMeal = useCallback(
     async (id: string) => {
       const existing = data.meals.find((m) => m.id === id)
-      if (useCloud && uid) await removeDoc(uid, 'meals', id)
       persistLocal((prev) => ({ ...prev, meals: prev.meals.filter((m) => m.id !== id) }))
+      queueCloud({ collection: 'meals', id, kind: 'delete' })
       if (existing) queueHealthExport(() => removeMealFromHealth(existing))
     },
-    [data.meals, persistLocal, uid, useCloud],
+    [data.meals, persistLocal, queueCloud],
   )
 
   const saveWeight = useCallback(
@@ -476,28 +569,28 @@ export function useAppData() {
         kg: Math.round(kg * 100) / 100,
         createdAt: existing?.createdAt ?? Date.now(),
       }
-      if (useCloud && uid) await upsertDoc(uid, 'weights', entry.id, { ...entry })
       persistLocal((prev) => ({
         ...prev,
         weights: [...prev.weights.filter((w) => w.date !== date), entry],
       }))
+      queueCloud({ collection: 'weights', id: entry.id, kind: 'upsert', payload: { ...entry } })
       queueHealthExport(() => exportWeightToHealth(entry))
       return entry
     },
-    [data.weights, persistLocal, uid, useCloud],
+    [data.weights, persistLocal, queueCloud],
   )
 
   const deleteWeight = useCallback(
     async (id: string) => {
       const existing = data.weights.find((w) => w.id === id)
-      if (useCloud && uid) await removeDoc(uid, 'weights', id)
       persistLocal((prev) => ({
         ...prev,
         weights: prev.weights.filter((w) => w.id !== id),
       }))
+      queueCloud({ collection: 'weights', id, kind: 'delete' })
       if (existing) queueHealthExport(() => removeWeightFromHealth(existing))
     },
-    [data.weights, persistLocal, uid, useCloud],
+    [data.weights, persistLocal, queueCloud],
   )
 
   const deleteMeasurement = useCallback(
@@ -508,17 +601,17 @@ export function useAppData() {
       const ids = date
         ? data.measurements.filter((m) => m.date === date).map((m) => m.id)
         : [id]
-      if (useCloud && uid) {
-        await Promise.all(ids.map((docId) => removeDoc(uid, 'measurements', docId)))
-      }
       persistLocal((prev) => ({
         ...prev,
         measurements: date
           ? prev.measurements.filter((m) => m.date !== date)
           : prev.measurements.filter((m) => m.id !== id),
       }))
+      for (const docId of ids) {
+        queueCloud({ collection: 'measurements', id: docId, kind: 'delete' })
+      }
     },
-    [data.measurements, persistLocal, uid, useCloud],
+    [data.measurements, persistLocal, queueCloud],
   )
 
   // Fix known Telegram typo weights (59.8→65.8, 55.7→65.7) in local + cloud.
@@ -526,24 +619,14 @@ export function useAppData() {
     if (!ready) return
     const { changed } = applyKnownWeightFixes(data.weights)
     if (!changed.length) return
-    let cancelled = false
-    void (async () => {
-      if (useCloud && uid) {
-        for (const entry of changed) {
-          if (cancelled) return
-          await upsertDoc(uid, 'weights', entry.id, { ...entry })
-        }
-      }
-      if (cancelled) return
-      persistLocal((prev) => {
-        const again = applyKnownWeightFixes(prev.weights)
-        return again.changed.length ? { ...prev, weights: again.weights } : prev
-      })
-    })()
-    return () => {
-      cancelled = true
+    persistLocal((prev) => {
+      const again = applyKnownWeightFixes(prev.weights)
+      return again.changed.length ? { ...prev, weights: again.weights } : prev
+    })
+    for (const entry of changed) {
+      queueCloud({ collection: 'weights', id: entry.id, kind: 'upsert', payload: { ...entry } })
     }
-  }, [ready, data.weights, persistLocal, uid, useCloud])
+  }, [ready, data.weights, persistLocal, queueCloud])
 
   const saveSteps = useCallback(
     async (date: string, count: number) => {
@@ -557,14 +640,14 @@ export function useAppData() {
         count: Math.round(count),
         createdAt: existing?.createdAt ?? Date.now(),
       }
-      if (useCloud && uid) await upsertDoc(uid, 'steps', entry.id, { ...entry })
       persistLocal((prev) => ({
         ...prev,
         steps: [...prev.steps.filter((s) => s.date !== date), entry],
       }))
+      queueCloud({ collection: 'steps', id: entry.id, kind: 'upsert', payload: { ...entry } })
       return entry
     },
-    [data.steps, persistLocal, uid, useCloud],
+    [data.steps, persistLocal, queueCloud],
   )
 
   const saveMeasurement = useCallback(
@@ -596,19 +679,22 @@ export function useAppData() {
       }
       suppressedMeasureDates.current.delete(entry.date)
       const staleIds = sameDate.map((m) => m.id).filter((id) => id !== entry.id)
-      if (useCloud && uid) {
-        await upsertDoc(uid, 'measurements', entry.id, { ...entry })
-        if (staleIds.length) {
-          await Promise.all(staleIds.map((id) => removeDoc(uid, 'measurements', id)))
-        }
-      }
       persistLocal((prev) => ({
         ...prev,
         measurements: [...prev.measurements.filter((m) => m.date !== entry.date), entry],
       }))
+      queueCloud({
+        collection: 'measurements',
+        id: entry.id,
+        kind: 'upsert',
+        payload: { ...entry },
+      })
+      for (const staleId of staleIds) {
+        queueCloud({ collection: 'measurements', id: staleId, kind: 'delete' })
+      }
       return entry
     },
-    [data.measurements, persistLocal, uid, useCloud],
+    [data.measurements, persistLocal, queueCloud],
   )
 
   const saveDayNote = useCallback(
@@ -636,11 +722,11 @@ export function useAppData() {
       }
 
       if (isJournalDraftEmpty(draft)) {
-        if (existing && useCloud && uid) await removeDoc(uid, 'dayNotes', existing.id)
         persistLocal((prev) => ({
           ...prev,
           dayNotes: (prev.dayNotes ?? []).filter((n) => n.date !== input.date),
         }))
+        if (existing) queueCloud({ collection: 'dayNotes', id: existing.id, kind: 'delete' })
         return null
       }
 
@@ -658,14 +744,14 @@ export function useAppData() {
       })
       if (!entry) return null
 
-      if (useCloud && uid) await upsertDoc(uid, 'dayNotes', entry.id, { ...entry })
       persistLocal((prev) => ({
         ...prev,
         dayNotes: [...(prev.dayNotes ?? []).filter((n) => n.date !== entry.date), entry],
       }))
+      queueCloud({ collection: 'dayNotes', id: entry.id, kind: 'upsert', payload: { ...entry } })
       return entry
     },
-    [data.dayNotes, persistLocal, uid, useCloud],
+    [data.dayNotes, persistLocal, queueCloud],
   )
 
   const saveMedCheck = useCallback(
@@ -697,22 +783,22 @@ export function useAppData() {
       }
 
       if (isMedDayEmpty(cleaned)) {
-        if (existing && useCloud && uid) await removeDoc(uid, 'medDays', existing.id)
         persistLocal((prev) => ({
           ...prev,
           medDays: (prev.medDays ?? []).filter((m) => m.date !== input.date),
         }))
+        if (existing) queueCloud({ collection: 'medDays', id: existing.id, kind: 'delete' })
         return null
       }
 
-      if (useCloud && uid) await upsertDoc(uid, 'medDays', cleaned.id, { ...cleaned })
       persistLocal((prev) => ({
         ...prev,
         medDays: [...(prev.medDays ?? []).filter((m) => m.date !== cleaned.date), cleaned],
       }))
+      queueCloud({ collection: 'medDays', id: cleaned.id, kind: 'upsert', payload: { ...cleaned } })
       return cleaned
     },
-    [data.medDays, persistLocal, uid, useCloud],
+    [data.medDays, persistLocal, queueCloud],
   )
 
   const savePeriodStart = useCallback(
@@ -731,12 +817,17 @@ export function useAppData() {
         wrote.ok = true
         return { ...prev, periodStarts: [...prev.periodStarts, entry] }
       })
-      if (wrote.ok && useCloud && uid) {
-        await upsertDoc(uid, 'periodStarts', entry.id, { ...entry })
+      if (wrote.ok) {
+        queueCloud({
+          collection: 'periodStarts',
+          id: entry.id,
+          kind: 'upsert',
+          payload: { ...entry },
+        })
       }
       return entry
     },
-    [data.periodStarts, persistLocal, uid, useCloud],
+    [data.periodStarts, persistLocal, queueCloud],
   )
 
   const removePeriodStart = useCallback(
@@ -749,9 +840,9 @@ export function useAppData() {
           periodStarts: prev.periodStarts.filter((p) => p.id !== id),
         }
       })
-      if (useCloud && uid) await removeDoc(uid, 'periodStarts', id)
+      queueCloud({ collection: 'periodStarts', id, kind: 'delete' })
     },
-    [persistLocal, uid, useCloud],
+    [persistLocal, queueCloud],
   )
 
   // Collapse accidental duplicate period starts left by an older sync race.
@@ -759,38 +850,30 @@ export function useAppData() {
     if (!ready) return
     const { kept, droppedIds } = dedupePeriodStarts(data.periodStarts)
     if (kept.length === data.periodStarts.length && droppedIds.length === 0) return
-    void (async () => {
-      if (useCloud && uid) {
-        for (const id of droppedIds) {
-          await removeDoc(uid, 'periodStarts', id)
-        }
-      }
-      persistLocal((prev) => {
-        const again = dedupePeriodStarts(prev.periodStarts)
-        if (again.kept.length === prev.periodStarts.length) return prev
-        return { ...prev, periodStarts: again.kept }
-      })
-    })()
-  }, [ready, data.periodStarts, persistLocal, uid, useCloud])
+    persistLocal((prev) => {
+      const again = dedupePeriodStarts(prev.periodStarts)
+      if (again.kept.length === prev.periodStarts.length) return prev
+      return { ...prev, periodStarts: again.kept }
+    })
+    for (const id of droppedIds) {
+      queueCloud({ collection: 'periodStarts', id, kind: 'delete' })
+    }
+  }, [ready, data.periodStarts, persistLocal, queueCloud])
 
   // Same for measurements: one entry per date; remove cloud orphans.
   useEffect(() => {
     if (!ready) return
     const { kept, droppedIds } = dedupeMeasurements(data.measurements)
     if (kept.length === data.measurements.length && droppedIds.length === 0) return
-    void (async () => {
-      if (useCloud && uid) {
-        for (const id of droppedIds) {
-          await removeDoc(uid, 'measurements', id)
-        }
-      }
-      persistLocal((prev) => {
-        const again = dedupeMeasurements(prev.measurements)
-        if (again.kept.length === prev.measurements.length) return prev
-        return { ...prev, measurements: again.kept }
-      })
-    })()
-  }, [ready, data.measurements, persistLocal, uid, useCloud])
+    persistLocal((prev) => {
+      const again = dedupeMeasurements(prev.measurements)
+      if (again.kept.length === prev.measurements.length) return prev
+      return { ...prev, measurements: again.kept }
+    })
+    for (const id of droppedIds) {
+      queueCloud({ collection: 'measurements', id, kind: 'delete' })
+    }
+  }, [ready, data.measurements, persistLocal, queueCloud])
 
   // Seed catalog products for recipes (spices, veg, sauces…). Version bump re-merges missing.
   useEffect(() => {
@@ -801,17 +884,15 @@ export function useAppData() {
     const { added } = mergeSeedSpiceProducts(data.foods)
     markSeededSpiceProducts()
     if (added.length === 0) return
-    void (async () => {
-      if (useCloud && uid) {
-        await Promise.all(added.map((f) => upsertCatalogFood(f.id, { ...f })))
-      }
-      persistLocal((prev) => {
-        const merged = mergeSeedSpiceProducts(prev.foods)
-        if (merged.added.length === 0) return prev
-        return { ...prev, foods: merged.foods }
-      })
-    })()
-  }, [ready, data.foods, persistLocal, uid, useCloud])
+    persistLocal((prev) => {
+      const merged = mergeSeedSpiceProducts(prev.foods)
+      if (merged.added.length === 0) return prev
+      return { ...prev, foods: merged.foods }
+    })
+    for (const food of added) {
+      queueCloud({ collection: 'foods', id: food.id, kind: 'upsert', payload: { ...food } })
+    }
+  }, [ready, data.foods, persistLocal, queueCloud])
 
   const saveCareProduct = useCallback(
     async (
@@ -856,13 +937,6 @@ export function useAppData() {
         ...(how ? { how } : {}),
         ...(input.archived ? { archived: true } : {}),
       }
-      if (useCloud && uid) {
-        await upsertDoc(uid, 'careProducts', item.id, {
-          ...item,
-          how: how || null,
-          archived: item.archived === true ? true : null,
-        })
-      }
       persistLocal((prev) => ({
         ...prev,
         careProducts: [
@@ -870,9 +944,19 @@ export function useAppData() {
           item,
         ],
       }))
+      queueCloud({
+        collection: 'careProducts',
+        id: item.id,
+        kind: 'upsert',
+        payload: {
+          ...item,
+          how: how || null,
+          archived: item.archived === true ? true : null,
+        },
+      })
       return item
     },
-    [data.careProducts, persistLocal, uid, useCloud],
+    [data.careProducts, persistLocal, queueCloud],
   )
 
   const archiveCareProduct = useCallback(
@@ -901,15 +985,14 @@ export function useAppData() {
       }
 
       if (isCareDayEmpty(cleaned)) {
-        if (useCloud && uid) await removeDoc(uid, 'careDays', cleaned.id)
         persistLocal((prev) => ({
           ...prev,
           careDays: (prev.careDays ?? []).filter((d) => d.date !== cleaned.date),
         }))
+        queueCloud({ collection: 'careDays', id: cleaned.id, kind: 'delete' })
         return null
       }
 
-      if (useCloud && uid) await upsertDoc(uid, 'careDays', cleaned.id, { ...cleaned })
       persistLocal((prev) => ({
         ...prev,
         careDays: [
@@ -917,9 +1000,10 @@ export function useAppData() {
           cleaned,
         ],
       }))
+      queueCloud({ collection: 'careDays', id: cleaned.id, kind: 'upsert', payload: { ...cleaned } })
       return cleaned
     },
-    [persistLocal, uid, useCloud],
+    [persistLocal, queueCloud],
   )
 
   const toggleCareProductCheck = useCallback(
@@ -1044,44 +1128,23 @@ export function useAppData() {
       }))
       await yieldUi()
 
-      if (useCloud && uid) {
-        if (mealsToRemove.length) {
-          onProgress?.(`Чищу старые записи 0/${mealsToRemove.length}…`)
-          await uploadInBatches(
-            mealsToRemove,
-            3,
-            async (meal) => {
-              await removeDoc(uid, 'meals', meal.id)
-            },
-            (done) => onProgress?.(`Чищу старые записи ${done}/${mealsToRemove.length}…`),
-          )
-        }
-        const cloudTotal = mealsToSave.length + weightsToSave.length
-        onProgress?.(`В облако 0/${cloudTotal}…`)
-        await uploadInBatches(
-          mealsToSave,
-          3,
-          async (meal) => {
-            await upsertDoc(uid, 'meals', meal.id, { ...meal })
-          },
-          (done) => onProgress?.(`В облако ${done}/${cloudTotal}…`),
-        )
-        await uploadInBatches(
-          weightsToSave,
-          3,
-          async (entry) => {
-            await upsertDoc(uid, 'weights', entry.id, { ...entry })
-          },
-          (done) =>
-            onProgress?.(
-              `В облако ${mealsToSave.length + done}/${cloudTotal}…`,
-            ),
-        )
+      for (const meal of mealsToRemove) {
+        queueCloud({ collection: 'meals', id: meal.id, kind: 'delete' })
+      }
+      for (const meal of mealsToSave) {
+        queueCloud({ collection: 'meals', id: meal.id, kind: 'upsert', payload: { ...meal } })
+      }
+      for (const entry of weightsToSave) {
+        queueCloud({ collection: 'weights', id: entry.id, kind: 'upsert', payload: { ...entry } })
+      }
+
+      if (countOutbox() > 0 && (typeof navigator === 'undefined' || navigator.onLine === false || !uid)) {
+        onProgress?.('Сохранено на устройстве. Передам в базу, когда появится интернет.')
       }
 
       return { meals: mealsToSave.length, weights: weightsToSave.length }
     },
-    [data.meals, data.weights, persistLocal, uid, useCloud],
+    [data.meals, data.weights, persistLocal, queueCloud, uid],
   )
 
   const mode = useMemo(
@@ -1094,6 +1157,7 @@ export function useAppData() {
     ready,
     mode,
     cloudError,
+    syncWaiting,
     uid,
     user,
     saveFood,

@@ -44,26 +44,12 @@ import type {
 import { BarcodeIcon } from '../components/BarcodeIcon'
 import { CloseIcon } from '../components/CloseIcon'
 import { DateField } from '../components/DateField'
+import { useMealBarcode } from '../components/MealBarcodeEntry'
 import { MicIcon } from '../components/MicIcon'
 import { LibraryMenuIcon } from '../components/MoreMenuIcons'
-import {
-  parsePackageGrams,
-  resolveBarcodeForMeal,
-  type BarcodeLinkCandidate,
-} from '../lib/barcodeMeal'
-import type { BarcodeProductHit } from '../lib/barcodeLookup'
-import { isBarcodeScanSupported, scanProductBarcode } from '../lib/barcodeScan'
-import { generateAliases } from '../lib/foodAliases'
-import { inferFoodCategory } from '../lib/foodCategory'
 import { MealSpeechCancelled, recognizeMealSpeech } from '../lib/mealDictation'
-import { barcodesMatch } from '../lib/parseNutritionText'
 import { resolveSpokenMeal } from '../lib/spokenMeal'
 import { LibraryScreen } from './LibraryScreen'
-
-type PendingBarcodeLink = {
-  hit: BarcodeProductHit
-  candidates: BarcodeLinkCandidate[]
-}
 
 const PARSE_SOURCE_LABEL: Record<MealParseSource, string> = {
   library: 'каталог',
@@ -132,15 +118,8 @@ export function AddMealScreen({
   const [estimatingProduct, setEstimatingProduct] = useState(false)
   const [estimatingItemIndex, setEstimatingItemIndex] = useState<number | null>(null)
   const [listening, setListening] = useState(false)
-  const [scanBusy, setScanBusy] = useState(false)
-  const [showBarcodeEntry, setShowBarcodeEntry] = useState(false)
-  const [barcodeDraft, setBarcodeDraft] = useState('')
   const [showCatalogPicker, setShowCatalogPicker] = useState(false)
   const [catalogQuery, setCatalogQuery] = useState('')
-  const [pendingBarcodeLink, setPendingBarcodeLink] = useState<PendingBarcodeLink | null>(
-    null,
-  )
-  const scanSupported = isBarcodeScanSupported()
   const viewRef = useRef(view)
   viewRef.current = view
   const seedAppliedRef = useRef(false)
@@ -455,6 +434,25 @@ export function AddMealScreen({
     setDraft((prev) => (prev ? { ...prev, mealType: next } : prev))
   }
 
+  const appendFoodRef = useRef<(food: FoodItem, note?: string) => void>(() => {})
+  const { scanBusy, scan: scanBarcode, dismiss: dismissBarcode, panels: barcodePanels } =
+    useMealBarcode({
+      foods: data.foods,
+      onSaveFood,
+      busy,
+      listening,
+      onError: (message) => {
+        if (message) {
+          setError(message)
+          setInfo(null)
+        } else {
+          setError(null)
+        }
+      },
+      onInfo: setInfo,
+      onAddFood: (food, note) => appendFoodRef.current(food, note),
+    })
+
   const appendFoodToDraft = (food: FoodItem, note?: string) => {
     const item = mealItemFromFood(food)
     setDraft((prev) => {
@@ -477,14 +475,13 @@ export function AddMealScreen({
       }
     })
     setMealTypeTouched(true)
-    setPendingBarcodeLink(null)
-    setShowBarcodeEntry(false)
-    setBarcodeDraft('')
+    dismissBarcode()
     setShowCatalogPicker(false)
     setCatalogQuery('')
     setInfo(note ?? `«${food.name}» добавлен`)
     setError(null)
   }
+  appendFoodRef.current = appendFoodToDraft
 
   const catalogPickFoods = useMemo(() => {
     const q = normalizeCatalogQuery(catalogQuery)
@@ -492,120 +489,6 @@ export function AddMealScreen({
     const filtered = q ? list.filter((f) => foodMatchesCatalogQuery(f, q)) : list
     return filtered.sort((a, b) => a.name.localeCompare(b.name, 'ru')).slice(0, 48)
   }, [data.foods, catalogQuery])
-
-  const foodInputFromExisting = (
-    food: FoodItem,
-    barcode: string,
-  ): Omit<FoodItem, 'id' | 'updatedAt'> & { id: string } => ({
-    id: food.id,
-    name: food.name,
-    aliases: food.aliases,
-    per100g: food.per100g,
-    kind: food.kind ?? 'ingredient',
-    ...(food.recipe ? { recipe: food.recipe } : {}),
-    ...(food.brand ? { brand: food.brand } : {}),
-    ...(food.category ? { category: food.category } : {}),
-    ...(food.portionGrams != null ? { portionGrams: food.portionGrams } : {}),
-    ...(food.menuId ? { menuId: food.menuId } : {}),
-    barcode,
-  })
-
-  const linkBarcodeToFood = async (food: FoodItem, hit: BarcodeProductHit) => {
-    const code = hit.barcode.replace(/\D/g, '')
-    const saved =
-      food.barcode && barcodesMatch(food.barcode, code)
-        ? food
-        : await onSaveFood(foodInputFromExisting(food, code))
-    appendFoodToDraft(saved, `Штрихкод привязан к «${saved.name}»`)
-  }
-
-  const createFoodFromHit = async (hit: BarcodeProductHit) => {
-    const portionGrams = parsePackageGrams(hit.package)
-    const saved = await onSaveFood({
-      name: hit.name,
-      aliases: generateAliases(hit.name),
-      per100g: hit.per100g,
-      kind: 'ingredient',
-      ...(hit.brand ? { brand: hit.brand } : {}),
-      category: inferFoodCategory(hit.name),
-      ...(portionGrams != null ? { portionGrams } : {}),
-      barcode: hit.barcode.replace(/\D/g, ''),
-    })
-    appendFoodToDraft(saved, `«${saved.name}» добавлен в каталог и в приём`)
-  }
-
-  const runBarcodeAction = async (action: () => Promise<void>) => {
-    setScanBusy(true)
-    setError(null)
-    try {
-      await action()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Ошибка штрихкода')
-      setInfo(null)
-    } finally {
-      setScanBusy(false)
-    }
-  }
-
-  const applyBarcodeCode = async (rawCode: string) => {
-    const digits = rawCode.replace(/\D/g, '')
-    if (digits.length < 8) throw new Error('Штрихкод слишком короткий')
-    setScanBusy(true)
-    setError(null)
-    setInfo('Ищу продукт по штрихкоду…')
-    setPendingBarcodeLink(null)
-    try {
-      const resolved = await resolveBarcodeForMeal(digits, data.foods)
-      if (resolved.kind === 'known') {
-        appendFoodToDraft(resolved.food)
-        return
-      }
-      if (resolved.kind === 'not_found') {
-        setInfo(null)
-        throw new Error(resolved.message)
-      }
-      if (resolved.kind === 'auto_link') {
-        await linkBarcodeToFood(resolved.food, resolved.hit)
-        return
-      }
-      if (resolved.kind === 'create') {
-        await createFoodFromHit(resolved.hit)
-        return
-      }
-      setInfo(null)
-      setPendingBarcodeLink({
-        hit: resolved.hit,
-        candidates: resolved.candidates,
-      })
-    } finally {
-      setScanBusy(false)
-    }
-  }
-
-  const onScanBarcode = async () => {
-    if (busy || listening || scanBusy) return
-    setError(null)
-    setInfo(null)
-    try {
-      if (scanSupported) {
-        setScanBusy(true)
-        const code = await scanProductBarcode()
-        setScanBusy(false)
-        if (!code) {
-          setInfo('Сканирование отменено')
-          return
-        }
-        await applyBarcodeCode(code)
-        return
-      }
-      setShowBarcodeEntry(true)
-      setInfo('Введите штрихкод вручную (сканер есть в Android-приложении).')
-    } catch (err) {
-      setScanBusy(false)
-      setError(err instanceof Error ? err.message : 'Ошибка сканера')
-      setInfo(null)
-    }
-  }
 
   if (view === 'library') {
     return (
@@ -730,7 +613,7 @@ export function AddMealScreen({
           title="Добавить продукт по штрихкоду"
           onClick={() => {
             setShowCatalogPicker(false)
-            void onScanBarcode()
+            void scanBarcode()
           }}
         >
           <BarcodeIcon size={22} />
@@ -743,8 +626,7 @@ export function AddMealScreen({
           aria-label="Из справочника"
           title="Добавить продукт из справочника"
           onClick={() => {
-            setShowBarcodeEntry(false)
-            setPendingBarcodeLink(null)
+            dismissBarcode()
             setShowCatalogPicker((open) => !open)
             if (showCatalogPicker) setCatalogQuery('')
           }}
@@ -816,101 +698,7 @@ export function AddMealScreen({
           </div>
         </div>
       )}
-      {showBarcodeEntry && (
-        <div className="barcode-manual-row">
-          <input
-            type="text"
-            inputMode="numeric"
-            autoComplete="off"
-            placeholder="Штрихкод"
-            value={barcodeDraft}
-            disabled={scanBusy || busy}
-            onChange={(e) => setBarcodeDraft(e.target.value)}
-            aria-label="Штрихкод вручную"
-          />
-          <button
-            type="button"
-            className="secondary-btn"
-            disabled={scanBusy || busy || !barcodeDraft.trim()}
-            onClick={() =>
-              void applyBarcodeCode(barcodeDraft).catch((err) => {
-                setError(err instanceof Error ? err.message : 'Ошибка поиска')
-                setInfo(null)
-              })
-            }
-          >
-            {scanBusy ? 'Ищу…' : 'Найти'}
-          </button>
-          <button
-            type="button"
-            className="ghost-btn"
-            disabled={scanBusy || busy}
-            onClick={() => {
-              setShowBarcodeEntry(false)
-              setBarcodeDraft('')
-            }}
-          >
-            Отмена
-          </button>
-        </div>
-      )}
-      {pendingBarcodeLink && (
-        <div className="draft-pick-panel barcode-link-panel">
-          <p className="draft-pick-title">Связать штрихкод с продуктом из каталога?</p>
-          <p className="muted small barcode-link-hit">
-            Найдено: <strong>{pendingBarcodeLink.hit.name}</strong>
-            {pendingBarcodeLink.hit.brand ? ` · ${pendingBarcodeLink.hit.brand}` : ''}
-            {' · '}
-            {Math.round(pendingBarcodeLink.hit.per100g.kcal)} ккал / 100 г
-          </p>
-          <ul className="draft-food-list">
-            {pendingBarcodeLink.candidates.map(({ food, score }) => (
-              <li key={food.id}>
-                <button
-                  type="button"
-                  className="draft-food-option"
-                  disabled={scanBusy || busy}
-                  onClick={() =>
-                    void runBarcodeAction(() =>
-                      linkBarcodeToFood(food, pendingBarcodeLink.hit),
-                    )
-                  }
-                >
-                  <strong>{food.name}</strong>
-                  <span className="muted small">
-                    {food.brand ? `${food.brand} · ` : ''}
-                    {Math.round(food.per100g.kcal)} ккал / 100 г
-                    {food.portionGrams != null && food.portionGrams > 0
-                      ? ` · порция ${food.portionGrams} г`
-                      : ''}
-                    {` · ≈${Math.round(score)}%`}
-                  </span>
-                </button>
-              </li>
-            ))}
-          </ul>
-          <div className="btn-row barcode-link-actions">
-            <button
-              type="button"
-              className="secondary-btn"
-              disabled={scanBusy || busy}
-              onClick={() =>
-                void runBarcodeAction(() => createFoodFromHit(pendingBarcodeLink.hit))
-              }
-            >
-              Создать новый: {pendingBarcodeLink.hit.name}
-            </button>
-            <button
-              type="button"
-              className="ghost-btn"
-              disabled={scanBusy || busy}
-              onClick={() => setPendingBarcodeLink(null)}
-            >
-              Отмена
-            </button>
-          </div>
-        </div>
-      )}
+      {barcodePanels}
       {error && (
         <div className="form-msg-block">
           <p className="form-msg error">{error}</p>
@@ -1048,7 +836,7 @@ export function AddMealScreen({
                 setEstimatingProduct(false)
               }
             }}
-            onScanBarcode={() => void onScanBarcode()}
+            onScanBarcode={() => void scanBarcode()}
             scanBusy={scanBusy}
             onSaveToLibrary={(index) => void saveToLibrary(index)}
             savingFoodIndex={savingFoodIndex}

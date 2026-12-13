@@ -24,6 +24,7 @@ import {
   sanitizeWeight,
 } from '../lib/sanitize'
 import type { AppSettings } from '../lib/settings'
+import type { OutboxOp } from './syncOutbox'
 import type {
   AppData,
   CareDayEntry,
@@ -221,6 +222,18 @@ export async function upsertDoc(
 
 export async function removeDoc(uid: string, colName: string, id: string): Promise<void> {
   await deleteDoc(doc(planerCol(uid, colName), id))
+}
+
+/** One queued offline write. Foods live in the shared catalog; everything else is per user. */
+export async function runOutboxOp(uid: string, op: OutboxOp): Promise<void> {
+  if (op.kind === 'delete') {
+    if (op.collection === 'foods') await removeCatalogFood(op.id)
+    else await removeDoc(uid, op.collection, op.id)
+    return
+  }
+  const payload = op.payload ?? {}
+  if (op.collection === 'foods') await upsertCatalogFood(op.id, payload)
+  else await upsertDoc(uid, op.collection, op.id, payload)
 }
 
 function settingsDocRef(uid: string) {

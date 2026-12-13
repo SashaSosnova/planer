@@ -6,6 +6,7 @@ import {
   mealItemFromFood,
 } from '../components/MealDraftEditor'
 import { DateField } from '../components/DateField'
+import { useMealBarcode } from '../components/MealBarcodeEntry'
 import { MacroBar } from '../components/MacroBar'
 import { TrashIcon } from '../components/TrashIcon'
 import { todayIso } from '../lib/date'
@@ -60,6 +61,7 @@ export function MealDetailScreen({
   const [estimatingProduct, setEstimatingProduct] = useState(false)
   const [estimatingItemIndex, setEstimatingItemIndex] = useState<number | null>(null)
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
+  const [note, setNote] = useState<string | null>(null)
 
   const skipAutosave = useRef(true)
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -75,6 +77,7 @@ export function MealDetailScreen({
     setMealType(meal.mealType)
     setEatingOut(meal.eatingOut)
     setError(null)
+    setNote(null)
     setSaveState('idle')
     skipAutosave.current = true
     leavingRef.current = false
@@ -296,6 +299,25 @@ export function MealDetailScreen({
     }
   }
 
+  const barcode = useMealBarcode({
+    foods: data.foods,
+    onSaveFood,
+    busy: busy || estimatingProduct,
+    resetKey: meal.id,
+    onError: (message) => {
+      if (message) {
+        setError(message)
+        setNote(null)
+      } else {
+        setError(null)
+      }
+    },
+    onInfo: setNote,
+    onAddFood: (food) => {
+      setItems((prev) => [...prev, mealItemFromFood(food)])
+    },
+  })
+
   const totals = sumMacros(items.filter((i) => i.name.trim()))
 
   return (
@@ -384,9 +406,13 @@ export function MealDetailScreen({
             setEstimatingProduct(false)
           }
         }}
+        onScanBarcode={() => void barcode.scan()}
+        scanBusy={barcode.scanBusy}
         onSaveToLibrary={(index) => void saveToLibrary(index)}
         savingFoodIndex={savingFoodIndex}
       />
+      {barcode.panels}
+      {note && <p className="muted small meal-detail-save-hint">{note}</p>}
 
       <div className="meal-detail-footer">
         <button
